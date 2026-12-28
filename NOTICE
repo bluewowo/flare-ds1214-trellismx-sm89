@@ -1,0 +1,10 @@
+DeepSeek V4.1 Flash 1214 TrellisMX SM89 TP4 recipe
+Community modifications by bluewowo, 2026.
+
+The patches modify Flare runtime, scheduling, embedding delivery and model recipes.
+See licenses/hyperflare-inference.NOTICE and licenses/hyperflare-recipes.NOTICE.
+The upstream project licenses and third-party notices remain in the source trees
+downloaded at the revisions in sources.lock. Model weights, steering tensors,
+projection data, drivers and signed Core artifacts are not distributed here.
+The projection implementation credits karminski/deepseek-v4.1-flash-1214-issue-pov.
+The optional steering interface uses the jcartu WARMIND 1214 sidecar.

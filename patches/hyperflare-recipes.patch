@@ -1,0 +1,928 @@
+--- a/hyperflare_recipes/components/collectives.py
++++ b/hyperflare_recipes/components/collectives.py
+@@ -256,6 +256,13 @@
+         raise ValueError("all-reduce storage must use two- or four-byte elements")
+     fp8 = _sm89_tp8_dma_fp8_mode(group, device)
+     kwargs = {"fp8": fp8} if fp8 is not None else {}
++    if os.getenv('ADA_WIRE15'):
++        import torch.distributed as dist
++        assert is_sm89(device) and dist.get_world_size(group)==4 and hidden_size==5120 and max_tokens>=512 and element_bytes==2
++        mode, pieces, flag = os.environ['ADA_WIRE15'].split(':')
++        assert mode in ('bf16','i8_ring','i6_ring','i4_ring','i8_a2a','i6_a2a','mx_ring','i8') and pieces in ('1','2','4') and flag in ('std','mem','fused')
++        kwargs.update(fp8=mode,pieces=int(pieces),use_memop_sync=flag=='mem',fused_wait=flag=='fused')
++        print("WIRE15_ENABLED",dist.get_rank(group),max_tokens,mode,pieces,flag,flush=True)
+     return DmaAllReduce(
+         exchange_group=group,
+         device=device,
+--- a/hyperflare_recipes/components/deepseek_vision.py
++++ b/hyperflare_recipes/components/deepseek_vision.py
+@@ -72,10 +72,18 @@
+         def zeros(*shape):
+             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
+ 
+-        return cls(zeros(patches, 588), zeros(patches, 1024), zeros(patches, 1024),
+-            zeros(patches, 3072), *(zeros(patches, 16, 64) for _ in range(3)),
+-            zeros(patches, 1024), zeros(patches, 1024), MLPScratch.allocate(patches, 1024, 2816, device),
+-            zeros(patches // 9, 9216), *(zeros(patches // 9, hidden) for _ in range(3)))
++        ex=zeros(patches,5632).view(-1)
++        tmp=zeros(patches,2816).view(-1)
++        def a(w):
++            return ex[:patches*w].view(patches,w)
++        def b(w):
++            return tmp[:patches*w].view(patches,w)
++        return cls(b(588), a(1024), b(1024), a(3072),
++            *a(3072).reshape(3,patches,16,64).unbind(0),
++            b(1024), a(1024), MLPScratch(a(5632), b(2816), a(1024)),
++            a(1024).view(patches//9,9216), b(1024).view(-1)[:patches//9*hidden].view(-1,hidden),
++            a(1024).view(-1)[:patches//9*hidden].view(-1,hidden),
++            b(1024).view(-1)[:patches//9*hidden].view(-1,hidden))
+ 
+     def rows(self, patches):
+         return type(self)(
+@@ -176,10 +184,14 @@
+         for norm1, qkv, output, norm2, mlp in self.blocks:
+             q, k, v = qkv(norm1(residual)).view(-1, 3, 16, 64).unbind(1)
+             attended = self.attention(rotate(q), rotate(k), v.contiguous(), cu).flatten(1)
++            del q, k, v
+             residual = residual + output(attended)
++            del attended
+             residual = residual + mlp(norm2(residual))
+         normalized = self.norm(residual)
++        del residual, cos, sin, angles
+         merged = merge_image_features(normalized, indices)
++        del normalized
+         return self.align2(F.gelu(self.align1(merged)))
+ 
+ 
+--- a/hyperflare_recipes/components/embedding.py
++++ b/hyperflare_recipes/components/embedding.py
+@@ -22,6 +22,9 @@
+     def __init__(self, weight, ids, output, *, session, name, num_rows=None):
+         self.weight, self.ids, self.output, self.num_rows = weight, ids, output, num_rows
+         self.arguments = {"out": output, "num_rows": num_rows}
++        self.compact10 = weight.dtype==torch.uint8 and hasattr(weight,'_lookup_storage')
++        if self.compact10:
++            return
+         self.plan = embedding.plan(embedding.query_from_call(weight, ids, **self.arguments), device=weight.device)
+         def prepare(state):
+             prime_ids = torch.zeros_like(ids)
+@@ -51,6 +54,9 @@
+         if output is None:
+             shape, stride, dtype = self.output_layout
+             output = torch.empty_strided(shape, stride, dtype=dtype, device=ids.device)
++        if self.compact10:
++            import lookup10
++            return lookup10.fetch(self.weight,ids,num_rows,output)
+         if num_rows is not None:
+             output.zero_()
+         return embedding.run(self.weight, ids, out=output, num_rows=num_rows, plan=self.plan)
+--- a/hyperflare_recipes/components/linear.py
++++ b/hyperflare_recipes/components/linear.py
+@@ -337,6 +337,9 @@
+     def run_into(self, source: torch.Tensor, output: torch.Tensor, *, weight: torch.Tensor | None = None) -> torch.Tensor:
+         """Launch the selected projection into ``output`` on the current stream."""
+         rhs = self.weight if weight is None else weight
++        if getattr(rhs, "_ada_vision_peer", False):
++            # Copy each remote matrix once per visual forward on this graph's stream.
++            rhs = rhs.clone(memory_format=torch.contiguous_format)
+         if self.dense:
+             sm103_projection.dense_out(source, rhs, output, self.plan.handle)
+             return output
+--- a/hyperflare_recipes/components/mhc_overlap.py
++++ b/hyperflare_recipes/components/mhc_overlap.py
+@@ -664,7 +664,7 @@
+         ):
+             self.emit_mxfp8 = bool(
+                 self.emit_mxfp8
+-                or supports_prequant_mxfp8(self.experts.plan, self.tokens)
++                or (not getattr(self.experts,"ada265",False) and supports_prequant_mxfp8(self.experts.plan, self.tokens))
+             )
+         self.experts = None
+         self._native_mxfp8_mma = bool(
+@@ -1171,7 +1171,7 @@
+         ):
+             self.emit_mxfp8 = bool(
+                 self.emit_mxfp8
+-                or supports_prequant_mxfp8(self.experts.plan, self.tokens)
++                or (not getattr(self.experts,"ada265",False) and supports_prequant_mxfp8(self.experts.plan, self.tokens))
+             )
+         self.experts = None
+ 
+--- a/hyperflare_recipes/components/moe.py
++++ b/hyperflare_recipes/components/moe.py
+@@ -337,6 +337,12 @@
+     """
+ 
+     def __new__(cls, source=None, experts=None, *args, **kwargs):
++        if getattr(experts,'ada265',False):
++            if "w1s" in experts.data:
++                from draft10 import Draft10
++                return Draft10(source,experts,*args,**kwargs)
++            from ada_weights import AdaRouted
++            return AdaRouted(source,experts,*args,**kwargs)
+         # Experts loaded for SM103 execute through FlashInfer's native kernels, and
+         # offloaded NVFP4 scales execute through the shared tiered staging runtime.
+         # Unpickling, as compiler workers do with a forward's metadata, creates the
+--- a/hyperflare_recipes/components/packed_speculation.py
++++ b/hyperflare_recipes/components/packed_speculation.py
+@@ -358,7 +358,7 @@
+             # Vocabulary-parallel distribution confidence is reduced identically on every rank
+             # from the gathered softmax summary records, so no rank-0 broadcast is needed.
+             if o.collectives.get("runtime") is not None:
+-                validation_input = torch.empty((2, o.requests.capacity), dtype=torch.bfloat16, device=device)
++                validation_input = torch.empty((2, max(8, o.requests.capacity)),  dtype=torch.bfloat16, device=device)
+                 self.validation_shape = tuple(validation_input.shape)
+                 self.validation = PreparedAllReduce(
+                     validation_input,
+@@ -405,7 +405,7 @@
+                     name=name + ".confidence",
+                 ).functional(session=o.session)
+             else:
+-                validation_input = torch.empty((2, o.requests.capacity), dtype=torch.bfloat16, device=device)
++                validation_input = torch.empty((2, max(8, o.requests.capacity)),  dtype=torch.bfloat16, device=device)
+                 self.validation_shape = tuple(validation_input.shape)
+                 self.validation = PreparedAllReduce(
+                     validation_input,
+@@ -423,7 +423,7 @@
+                     name=name + ".confidence",
+                 ).functional(session=o.session)
+         else:
+-            validation_input = torch.empty((2, o.requests.capacity), dtype=torch.bfloat16, device=device)
++            validation_input = torch.empty((2, max(8, o.requests.capacity)),  dtype=torch.bfloat16, device=device)
+             self.validation_shape = tuple(validation_input.shape)
+             self.validation = PreparedAllReduce(
+                 validation_input,
+--- a/hyperflare_recipes/components/paged_generation.py
++++ b/hyperflare_recipes/components/paged_generation.py
+@@ -86,6 +86,9 @@
+     def _run(self, *, observe=False):
+         validation, present = self.batch.validate()
+         metadata = self.batch.begin(self.validation(validation), present=present)
++        if __import__("os").getenv("ADA_LOOKUP")=="1":
++            import lookup08
++            lookup08.absorb(self.batch.inputs.row_generations,metadata,metadata.lengths)
+         hidden, logits, auxiliary, _ = self.decoder(metadata)
+         if self.sample:
+             save_hidden(
+--- a/hyperflare_recipes/components/parallel_draft.py
++++ b/hyperflare_recipes/components/parallel_draft.py
+@@ -608,6 +608,8 @@
+         )
+         self.distribution_confidence = (self.vocabulary_parallel and self.draft is not None
+                                         and getattr(o.weights.draft, "confidence_head", None) is None)
++        if __import__("os").getenv("ADA_LOOKUP")=="1" and proposal_only:
++            self.distribution_confidence=True
+         self.draft_confidence = (torch.zeros((b, w - 1), dtype=torch.float32, device=device)
+                                  if self.distribution_confidence else None)
+         self.valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
+@@ -1316,6 +1318,10 @@
+                 base_offset = torch.where(o.generation[safe] == o.requests.generation[safe], o.offset[safe], 0)
+                 seed = o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
+             sampled = None if (has_draft and self.full_proposal is not None) else torch.zeros(b, dtype=torch.int64, device=device)
++        if __import__("os").getenv("ADA_LOOKUP")=="1" and w>1:
++            import lookup08
++            conf=lookup08.predict(o.inputs.row_generations,before,candidates,drafts,valid)
++            return DraftProposalState(before,active,candidates,drafts,valid,base_offset,None,None,offsets,confidence=conf)
+         draft_metadata = features = None
+         draft_support_ids = draft_support_probs = None
+         deferred_norm = bool(getattr(self, "deferred_vocab_norm", False))
+@@ -1824,6 +1830,9 @@
+         else:
+             committed = commit(logits.view(b, w, -1), acceptance=acceptance, inputs=proposal.candidates, **commit_kwargs)
+         counts = committed.emitted_count
++        if __import__("os").getenv("ADA_LOOKUP")=="1":
++            import lookup08
++            lookup08.absorb(o.inputs.row_generations,metadata,counts)
+         fused_hidden_commit = (w > 1 and getattr(self.decoder, "commits_hidden", False))
+         if fused_hidden_commit:
+             self.decoder.commit(counts, records, metadata,
+--- a/hyperflare_recipes/recipes/deepseek41/attention.py
++++ b/hyperflare_recipes/recipes/deepseek41/attention.py
+@@ -1038,7 +1038,9 @@
+             qkv_preencoded = key == "qkv_a" and qkv_encoded is not None
+             if qkv_preencoded and not use_quantized_seam:
+                 raise ValueError("preencoded qkv_a requires an MXFP8 quantized attention seam")
+-            self.projections[key] = QuantizedProjection(values, w, out,
++            proj12 = (__import__('qkv12').Shard if key=='qkv_a' and not draft and
++                      __import__('os').getenv('ADA_QKV12')=='1' else QuantizedProjection)
++            self.projections[key] = proj12(values, w, out,
+                 session=session, name=f"{name}.{key}", workspace=workspace, activation_mode="auto",
+                 mxfp8_min_amax=(1e-4 if use_quantized_seam and not qkv_preencoded
+                                 and (key != "q_b" or self.norm_quant is None) else None),
+--- a/hyperflare_recipes/recipes/deepseek41/bootstrap.py
++++ b/hyperflare_recipes/recipes/deepseek41/bootstrap.py
+@@ -476,7 +476,21 @@
+             supported_world_sizes=supported,
+             min_shard_align=min_shard_align,
+         )
+-        return aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
++        caps = aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
++        if __import__('os').getenv("ADA_TRIM09")=="1":
++            if __import__('os').getenv('ADA_PIPE14')=='1':
++                assert world==4 and self.prefill_chunk_size==2048 and set(caps)=={256,512,1024,1536,2048}
++                return tuple(v for v in caps if v in (256,2048))
++            if self.max_active==8 and self.prefill_chunk_size==512:
++                assert world==4 and self.dspark and set(caps)=={256,512}
++                return (64,256,512)
++            assert world==4 and self.prefill_chunk_size==1024 and set(caps)=={256,512,1024}
++            # Keep 256 and 1024. Small suffixes can be sampled without running 256 rows.
++            if __import__('os').getenv('DS25_SHORT')=='1':
++                assert self.dspark and self.max_active in (4,8) and alignment in (None,64,128,256,512,1024)
++                return (64,256,1024)
++            return tuple(v for v in caps if v!=512)
++        return caps
+ 
+     @property
+     def batch_capacities(self):
+@@ -496,8 +510,17 @@
+             return tuple(sorted({(batch, tokens) for batch, _, tokens in self.packed_speculative_depth_shapes}))
+         from ignition.components.capacity import packed_speculative_shapes
+ 
+-        return packed_speculative_shapes(self.max_active, max(self.speculative_widths),
++        shapes = packed_speculative_shapes(self.max_active, max(self.speculative_widths),
+             self.speculative_token_capacity, self.speculative_graph_budget) if self.draft_tokens else ()
++
++        if __import__('os').getenv('DS25_P15')=='1':
++            assert self.dspark and self.max_active==8 and self.draft_tokens==4
++            cap=self.speculative_token_capacity
++            assert cap in (20,24,30,40)
++            shapes=((1,4),(1,5),(2,10),(4,12),(4,20),(6,min(30,cap)),(8,cap))
++            assert len(shapes)==7 and len(shapes)<=self.speculative_graph_budget
++        return shapes
++
+ 
+     @property
+     def packed_speculative_depth_shapes(self):
+@@ -665,7 +688,7 @@
+         eff_width = eff_drafts + 1
+         target_name = f"verification{batch}x{eff_width}-tokens{packed_tokens}"
+         target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
+-            generate_proposals=False, target_token_capacity=packed_tokens,
++            generate_proposals=False, point_mass_proposal=(__import__("os").getenv("ADA_LOOKUP")=="1"), target_token_capacity=packed_tokens,
+             reported_verification_width=logical_width)
+         target.prepare()
+         name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
+@@ -1066,6 +1089,9 @@
+         pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
+         if config.kv_pages is not None:
+             pages = config.kv_pages
++        elif shard.world_size == 4 and getattr(config, "trellismx_source", None) is not None:
++            import os as _adaos
++            pages=max(pages,int(_adaos.environ.get("ADA_KV_PAGES","0")))
+         bytes_per_page = sum(shape[0] for _, shape in geometry.pages)
+         total_memory = virtual_device_memory(device, None, tuning_replica=config.tuning_replica)
+         max_row_bytes = min(total_memory, 64 << 30)
+@@ -1710,6 +1736,16 @@
+ @torch.no_grad()
+ @with_autotune_effort
+ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
++    with contextlib.ExitStack() as epoch:
++        if __import__("os").getenv("ADA_POOL12")=="1" and core_storage is not None:
++            work_pool = torch.cuda.MemPool(core_storage._allocator.allocator())
++            core_storage._preparation_pools.add(work_pool.id)
++            epoch.enter_context(torch.cuda.use_mem_pool(work_pool,device=core_storage.device))
++            del work_pool
++        return _rank_epoch12(snapshot,config,rank=rank,group=group,progress=progress,core_storage=core_storage,epoch=epoch)
++
++def _rank_epoch12(snapshot,config,*,rank,group,progress,core_storage,epoch):
++    __import__("mem12").begin(rank)
+     if config.sm103 is not None:
+         return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
+                                        progress=progress, core_storage=core_storage)
+@@ -1733,7 +1769,7 @@
+     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
+     coordinator = CollectivePreparation(group) if group is not None else None
+     sm89 = (8, 9) in (config.preparation_capabilities or ()) and is_sm89(device)
+-    if sm89 != (shard.world_size == 8):
++    if sm89 != (shard.world_size == 8) and not (sm89 and shard.world_size == 4 and config.trellismx_source is not None):
+         raise ValueError("DeepSeek V4.1 TP8 requires eight SM89 GPUs on one host")
+     sm89_engram_min_tokens = engram_allgather_min_tokens(device, world_size=shard.world_size) if sm89 else 512
+     load_engram_full = (
+@@ -1746,6 +1782,9 @@
+         and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
+     )
+     from hyperflare_recipes.components.sm103 import is_sm103
++    if __import__("os").getenv("ADA_GEMV08")=="1":
++        import tune08
++        tune08.install()
+     sharded_embedding = sm89
+     shared_mxfp8_head = _sm89_shared_mxfp8_head_enabled(sm89=sm89, world_size=shard.world_size)
+     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+@@ -1775,7 +1814,7 @@
+             else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+         )
+     )
+-    if sm89 and tmx_source is not None:
++    if sm89 and shard.world_size != 4 and tmx_source is not None:
+         raise ValueError("DeepSeek V4.1 TP8 requires checkpoint experts without TrellisMX")
+     model_tag = trellismx_predictor_model_tag(tmx_source)
+     offload_params = config.tiered_moe_offload
+@@ -1809,7 +1848,7 @@
+     dfly_identity = None
+     with core_storage.transient():
+         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
+-                                    dspark=config.dspark and not config.is_dfly2,
++                                    dspark=config.dspark and not config.is_dfly2 and not (__import__("os").getenv("ADA_LOOKUP")=="1"),
+                                     confidence=config.draft_tokens > 0 and not config.is_dfly2,
+                                     expert_scale_compression=config.expert_scale_compression,
+                                     draft_head_quantization=None if config.is_dfly2 else config.draft_head_quantization,
+@@ -1824,7 +1863,7 @@
+                                     steering_sidecar=config.steering_sidecar,
+                                     lcm_shards=lcm_shards,
+                                     trellismx_source=tmx_source)
+-        if sm89 and (not weights.vision or not config.image_concurrency):
++        if sm89 and shard.world_size == 8 and (not weights.vision or not config.image_concurrency):
+             raise ValueError("DeepSeek V4.1 TP8 requires MoonViT vision weights and slots")
+         if config.is_dfly2:
+             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+@@ -1899,10 +1938,15 @@
+         pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
+         if config.kv_pages is not None:
+             pages = config.kv_pages
++        elif shard.world_size == 4 and getattr(config, "trellismx_source", None) is not None:
++            import os as _adaos
++            pages=max(pages,int(_adaos.environ.get("ADA_KV_PAGES","0")))
+         bytes_per_page = page_bytes(weights.config)
+         total_memory = virtual_device_memory(device, group, tuning_replica=config.tuning_replica)
+         max_row_bytes = min(total_memory, 64 << 30)
+-        pool = ContinuationPool.allocate(weights.config, state_rows + 1, pages, device,
++        boot12 = min(pages,int(__import__("os").getenv("ADA_BOOT12",str(pages))))
++        assert boot12==pages or (boot12>=1024 and shard.world_size==4 and config.prefill_chunk_size in ((512,1024,2048) if __import__('os').getenv('ADA_PIPE14')=='1' else (512,1024)))
++        pool = ContinuationPool.allocate(weights.config, state_rows + 1, boot12, device,
+             storage=core_storage, maximum_pages=total_memory // bytes_per_page,
+             maximum_rows=max(state_rows + 1, max_row_bytes // layout.row_bytes),
+             backed_slots=min(state_rows + 1, 1 + execution_rows + slots),
+@@ -1940,6 +1984,10 @@
+                 group, device, max_rows=verification_samples, columns=512 * shard.world_size,
+                 ipc=core_storage.peer_storage))
+         tables = replace(tables, readiness_runtime=collective)
++        if __import__('os').getenv('ADA_QKV12')=='1':
++            __import__('qkv12').initialize(config,group,device,coordinator,core_storage)
++        if __import__('os').getenv('ADA_ROUTER12')=='1':
++            __import__('router12').initialize(config,group,device,coordinator,core_storage)
+         tuning_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
+             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
+             "contract": "deepseek41.graph-inputs.v1"}
+@@ -1972,8 +2020,10 @@
+         if (weights.config.decoder_start is not None
+                 and weights.config.text["candidate_source_layer_id"] >= weights.config.decoder_start):
+             candidate_tokens = max(min(candidate_tokens, 128), config.packed_prefill_max_tokens)
+-        prefill_storage = Scratch.allocate(config.prefill_chunk_size, config.packed_prefill_max_batch,
+-            shard.world_size, device, candidate_tokens=candidate_tokens)
++        demo_pool = core_storage.scratch_pool()
++        with demo_pool:
++            prefill_storage = Scratch.allocate(config.prefill_chunk_size, config.packed_prefill_max_batch,
++                shard.world_size, device, candidate_tokens=candidate_tokens)
+         scored_storage = (Scratch.allocate(config.prefill_chunk_size, 1, shard.world_size, device,
+             candidate_tokens=config.prefill_chunk_size)
+             if config.prompt_logprobs else None)
+@@ -2024,6 +2074,13 @@
+         forwards, signatures, metadata, scratch = {}, {}, {}, {}
+         speculation = None
+         if config.dspark:
++            if __import__("os").getenv("ADA_LOOKUP")=="1":
++                assert config.max_active==1 and use_vp_sampling and config.mtp_only and not config.is_dfly2
++                import lookup08
++                lookup08.init(device)
++                context_factory=lambda *args,**kwargs: None
++                draft_factory=lambda *args,**kwargs: None
++                print("LOOKUP08 GPU suffix proposals, point mass verification",flush=True)
+             from hyperflare_recipes.components.dspark import DSparkForwards, SpeculativePreparation
+ 
+             speculation = SpeculativePreparation(weights, tables, pool, requests, inputs, decoder_storage,
+@@ -2187,7 +2244,8 @@
+             forward_inputs=forward_inputs,
+             host_allocate=core_storage.host_allocate, device=device)
+         if vision_state is not None:
+-            vision_max = VisionScratch.allocate(max(PATCH_CAPACITIES), device, hidden=5120)
++            with demo_pool:
++                vision_max = VisionScratch.allocate(max(PATCH_CAPACITIES), device, hidden=5120)
+             for capacity in reversed(PATCH_CAPACITIES):
+                 name = f"vision{capacity}"
+                 vision_storage[capacity] = vision_max.rows(capacity)
+@@ -2264,6 +2322,17 @@
+         prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
+         arena.release_preparation()
+         release_unused()
++        torch.cuda.synchronize(device)
++        demo_pool.retire()
++        if __import__("os").getenv("ADA_POOL12")=="1":
++            torch.cuda.synchronize(device)
++            old_free12=torch.cuda.mem_get_info(device)[0]
++            epoch.close()
++            torch.cuda.empty_cache()
++            print("PREP12",rank,(torch.cuda.mem_get_info(device)[0]-old_free12)>>20,flush=True)
++        torch.cuda.empty_cache()
++        if progress is not None:
++            progress(f"retired example pool: {torch.cuda.mem_get_info(device)[0]>>20} MiB free")
+         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
+             pool=graph_pool, collective=collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
+             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
+@@ -2328,6 +2397,24 @@
+     if group is not None:
+         torch.distributed.barrier(group=group)
+     free, total = torch.cuda.mem_get_info(device)
++    if boot12 != pages:
++        required=(pages-boot12)*bytes_per_page
++        print("HEAD26",rank,free,required,(free-required)/1048576,flush=True)
++        head=[None]*shard.world_size
++        torch.distributed.all_gather_object(head,int(free-required),group=group)
++        if min(head)<24*1048576:
++            raise RuntimeError(f"budget26: {min(head)//1048576} MiB predicted free, no KV expansion")
++        torch.cuda.synchronize(device)
++        assert int(pool.memory_capacity[1].item()) == boot12
++        core_storage.grow("KV_PAGES",pages)
++        torch.cuda.synchronize(device)
++        regs12=[z for z in core_storage.dynamic_regions if z.group=="KV_PAGES"]
++        assert regs12 and all(z.nbytes>=z.unit_bytes*pages for z in regs12)
++        assert sum(z.unit_bytes for z in regs12)==bytes_per_page
++        pool.memory_capacity[1]=pages
++        torch.cuda.synchronize(device)
++        print("GROW12",rank,boot12,pages,sum(z.nbytes for z in regs12),flush=True)
++        free, total = torch.cuda.mem_get_info(device)
+     assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
+     buffers["request_pending_token"] = requests.pending_token
+     server_config = {"identity": identity, "model_id": snapshot.name,
+@@ -2341,6 +2428,7 @@
+             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
+             embedding_tables=range(len(tables.sources)),
+             steering=has_steering)}
++    __import__("mem12").probe("post",device)
+     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank],
+         "catalog_operand_bytes": catalog_bytes,
+         "weights_bytes": weights.allocated_bytes, "mapped_host_bytes": 0,
+--- a/hyperflare_recipes/recipes/deepseek41/decoder.py
++++ b/hyperflare_recipes/recipes/deepseek41/decoder.py
+@@ -1616,8 +1616,12 @@
+                 _mhc_weights(weights, "ffn", "ffn_norm"), ffn_hc_scratch, session=session,
+                 name=name + ".ffn_hc", workspace=workspace,
+                 pre_mix=s.attn_mix[:h], pre_out=s.pre_mix[:h], **options)
+-            self.router_projection = UnquantizedProjection(ffn_hc_scratch.normalized, weights.experts.router,
+-                s.router_logits[:h], session=session, name=name + ".router")
++            if weights.experts.router.shape[0]==96 and __import__('os').getenv('ADA_ROUTER12')=='1':
++                self.router_projection = __import__('router12').Shard(ffn_hc_scratch.normalized, weights.experts.router,
++                    s.router_logits[:h],session=session,name=name+".router",examples=examples)
++            else:
++                self.router_projection = UnquantizedProjection(ffn_hc_scratch.normalized, weights.experts.router,
++                    s.router_logits[:h], session=session, name=name + ".router")
+             router_scratch = s.router.rows(h)
+             self.has_valid_tokens = getattr(metadata, "live_counts", None) is not None
+             self.router = PreparedRouter(s.router_logits[:h], router_scratch, session=session, name=name + ".topk",
+@@ -1685,8 +1689,12 @@
+                 else PreparedAllReduce(s.attention.output, s.attention_output, runtime=runtime,
+                     coordinator=coordinator, session=session, name=name + ".attention_reduce")
+             )
+-            self.router_projection = UnquantizedProjection(s.ffn_hc.normalized, weights.experts.router, s.router_logits,
+-                session=session, name=name + ".router")
++            if weights.experts.router.shape[0]==96 and __import__('os').getenv('ADA_ROUTER12')=='1':
++                self.router_projection = __import__('router12').Shard(s.ffn_hc.normalized, weights.experts.router,
++                    s.router_logits, session=session, name=name+".router",examples=examples)
++            else:
++                self.router_projection = UnquantizedProjection(s.ffn_hc.normalized, weights.experts.router, s.router_logits,
++                    session=session, name=name + ".router")
+             self.has_valid_tokens = getattr(metadata, "live_counts", None) is not None
+             self.router = PreparedRouter(s.router_logits, s.router, session=session, name=name + ".topk",
+                 score_func=text["scoring_func"], renormalize=text["norm_topk_prob"],
+@@ -2675,6 +2683,9 @@
+                  image_mask=None, engram_projected=None, engram_gathered=None, engram_overlap=None,
+                  engram_project=None, ffn_engram_overlaps=None, shard_inputs=None, has_draft_ctx: bool = False,
+                  aux_capture: list[torch.Tensor] | None = None):
++        release26 = type(incoming) is list and len(incoming)==1 and isinstance(incoming[0],tuple) and os.getenv("ADA_RELEASE26")=="1"
++        if release26:
++            incoming=incoming.pop()
+         if getattr(self, "row_shard_dma", False):
+             if aux_capture is not None:
+                 raise ValueError("deferred aux capture requires non-pipelined full-row attention mHC")
+@@ -3066,9 +3077,13 @@
+                             if att_reduce_deps else self.attention_reduce(attended))
+         if steering is not None:
+             attention_output = steer_attention(attention_output, steering, token_scale, inplace=True)
++        if release26:
++            del incoming, attended
+         next_mix = torch.empty_like(attn_mix)
+         residual, post, comb, normalized = self.ffn_hc(attention_output, residual, post, comb,
+             pre_mix=attn_mix, pre_out=next_mix)
++        if release26:
++            del attention_output
+         pending = None if self.concurrent_shared is None else self.concurrent_shared.start(normalized)
+         router_logits = self.router_projection(normalized)
+         router_kwargs = ({"num_valid_tokens": metadata.live_counts[:1]}
+@@ -3110,6 +3125,8 @@
+         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
+             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
+         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
++        import ds_l15
++        self.l15_basis = ds_l15.load(scratch.residual.device)
+         self._offload_runtime = None
+         if weights.layers and getattr(
+             getattr(getattr(weights.layers[0], "experts", None), "experts", None),
+@@ -3221,7 +3238,7 @@
+                 return self.output_scratch.attention.output.shape[0]
+             return scratch.attention.output.shape[0]
+ 
+-        can_overlap = isinstance(workspace, ScratchArena) and workspace.overlap and mode == "prefill"
++        can_overlap = isinstance(workspace, ScratchArena) and workspace.overlap and mode == "prefill" and os.getenv("ADA_KEEP_WIDE","0")!="1"
+         encoder_tokens = scratch.attention.output.shape[0]
+         world = weights.shard.world_size
+         roce_overlap = _is_roce_overlap_runtime(runtime)
+@@ -3461,8 +3478,9 @@
+                 and not (index + 1 < len(active_layers) and layer_pipelined[index + 1])
+                 and not next_row_sharded
+             )
++            # L15 must finish post and reduction here, not in L16.
+             defer = (
+-                index + 1 < len(weights.layers)
++                index != 15 and index + 1 < len(weights.layers)
+                 and weights.layers[index + 1].engram is None
+                 and (not next_is_aux or can_defer_into_aux)
+             )
+@@ -3896,6 +3914,10 @@
+                 pre_mix = torch.zeros((embed_rows, 4), dtype=torch.float32, device=embed_device)
+                 pre_mix[:, 0].fill_(1)
+                 incoming = (residual,)
++                # incoming is the last required owner after expanding the embedding.
++                # No stream or address alias changes. Release Python references only.
++                if self.mode == "prefill" and os.getenv("ADA_RELEASE15")=="1":
++                    del residual, embedding
+         indices = self.window_metadata(metadata)
+         shard_inputs = None
+         if getattr(self, "row_shard_attention", False) and isinstance(indices, AttentionGeometry):
+@@ -4054,10 +4076,17 @@
+                 layer_image_mask = image_mask_sh
+             else:
+                 layer_image_mask = image_mask
++            # Transfer the prefill tuple to the layer so the caller doesn't retain
++            # 40 MiB of already consumed mHC streams through the expert path.
++            if self.mode == "prefill" and os.getenv("ADA_RELEASE26")=="1" and not torch.compiler.is_compiling():
++                incoming = [incoming]
+             incoming, pre_mix, record, selection = layer(incoming, pre_mix, metadata, indices, selection,
+                 boundary=boundary, window_cache=None if staging is None else staging[index],
+                 image_mask=layer_image_mask, engram_projected=engram_projected, engram_gathered=engram_gathered,
+                 engram_overlap=engram_overlap, engram_project=engram_project, **layer_kw)
++            if index == 15:
++                import ds_l15
++                ds_l15.project(incoming, self.l15_basis, self.mode)
+             if aux_slot is not None:
+                 aux_inputs[self.aux_layers.index(index)] = aux_slot[0]
+             if self.index_capture_layers and index in self.index_capture_layers:
+--- a/hyperflare_recipes/recipes/deepseek41/engram.py
++++ b/hyperflare_recipes/recipes/deepseek41/engram.py
+@@ -24,6 +24,7 @@
+ from hyperflare_recipes.components.sm89 import is_sm89
+ from ignition.components.state import gather_rows, save_hidden
+ from ignition.preparation.runtime_core import FileSource
++from .engram_spans import load_index, segments
+ from ignition.preparation.persistent import persistent_copy
+ from ignition.preparation.tuning import declare
+ from ignition.progress import phase
+@@ -48,6 +49,8 @@
+     All other topologies keep the 512-token threshold.
+     """
+     is_ada = (device is not None and is_sm89(device)) if sm89 is None else bool(sm89)
++    if is_ada and world_size==4 and os.getenv("ADA_SM89_TP4"):
++        return 4096
+     if not (is_ada and world_size == 8):
+         return 512
+     raw = os.environ.get("FLARE_SM89_ENGRAM_ALLGATHER_MIN_TOKENS", "").strip().lower()
+@@ -132,12 +135,21 @@
+         advisory_prefetch = _supports_advisory_prefetch()
+         sources, inputs, mailboxes, prefetch_mailboxes, row_mapping = {}, {}, {}, {}, {}
+         timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids))
++        external = load_index(manifest.snapshot, geometry)
++        if external:
++            if any(k in manifest.tensors for k in external):
++                raise ValueError("Ambiguous Engram source: both whole and segmented tables")
++            print("ENGRAM_SPANS", shard.rank, len(external),
++                  sum(len(v.pieces) for v in external.values()), flush=True)
+         with phase(progress, "Prepare embedding tables") as stage:
+             for index, layer in enumerate(geometry.layer_ids):
+                 rows = geometry.num_embeddings[index]
+                 pair = []
+                 for suffix, columns, dtype in (("weight", 256, "F8_E4M3"), ("scale", 8, "F8_E8M0")):
+                     name = f"layers.{layer}.engram.embed.{suffix}"
++                    if external:
++                        pair.append(external[name])
++                        continue
+                     metadata = manifest.tensors[name]
+                     if metadata.shape != (rows, columns) or metadata.dtype != dtype:
+                         raise ValueError(f"{name}: invalid Engram table geometry or dtype")
+@@ -183,10 +195,7 @@
+         """Source spans and native bindings for shared RAM delivery without core export."""
+         staged_heads = self.staged_heads
+         return {"vocabulary": len(self.token_map), "tables": [
+-            {"planes": [{"segments": [
+-                            {"path": str(source.path), "offset": source.offset + first * row_bytes,
+-                             "nbytes": (last - first) * row_bytes}
+-                            for first, last in partition.source_rows], "row_bytes": row_bytes}
++            {"planes": [{"segments": segments(source, partition.source_rows, row_bytes), "row_bytes": row_bytes}
+                         for source, row_bytes in zip(self.sources[layer], (256, 8), strict=True)],
+              "heads": staged_heads, "weights": f"engram_{layer}_weights", "scales": f"engram_{layer}_scales",
+              "hashes": f"engram_{layer}_hashes", "event": f"engram_{layer}_ready",
+@@ -224,9 +233,7 @@
+                     offsets[head] = first + partition.row_mapping[head][2]
+                 planes = dict(rank=bucket // buckets_per_rank, first_row=first, rows=partition.rows)
+                 for name, source, width in zip(("weights", "scales"), self.sources[layer], (256, 8), strict=True):
+-                    planes[name] = [dict(path=str(source.path), offset=source.offset + start * width,
+-                                         nbytes=(end - start) * width)
+-                                    for start, end in partition.source_rows]
++                    planes[name] = segments(source, partition.source_rows, width)
+                 if buckets == 1:
+                     table.update(weights=planes["weights"], scales=planes["scales"])
+                 else:
+--- /dev/null
++++ b/hyperflare_recipes/recipes/deepseek41/engram_spans.py
+@@ -0,0 +1,84 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Logical row spans, independent of the reader's tensor-parallel world size."""
++import hashlib
++import json
++from dataclasses import dataclass
++from pathlib import Path
++
++
++def require(ok, what):
++    if not ok:
++        raise ValueError(f"Engram: {what}")
++
++
++@dataclass(frozen=True)
++class RowPlane:
++    rows: int
++    width: int
++    pieces: tuple
++
++    @property
++    def nbytes(self):
++        return self.rows * self.width
++
++
++def segments(source, intervals, width):
++    if not isinstance(source, RowPlane):
++        return [dict(path=str(source.path), offset=source.offset + lo * width,
++                     nbytes=(hi - lo) * width) for lo, hi in intervals]
++    require(width == source.width, "row width mismatch")
++    result = []
++    for lo, hi in intervals:
++        require(0 <= lo < hi <= source.rows, "invalid row interval")
++        for start, end, path, offset in source.pieces:
++            left, right = max(lo, start), min(hi, end)
++            if left < right:
++                result.append(dict(path=str(path), offset=offset + (left-start)*width,
++                                   nbytes=(right-left)*width))
++    return result
++
++
++def load_index(snapshot, geometry, verify=False):
++    root = Path(snapshot).resolve(strict=True)
++    index = root / "engram.index.json"
++    if not index.exists() and not index.is_symlink():
++        return {}
++    require(index.resolve(strict=True).parent == root and index.stat().st_size < 16 << 20,
++            "invalid index path or size")
++    meta = json.loads(index.read_text())
++    require(meta["format"] == "engram-rows-v1", "unsupported index")
++    want = {f"layers.{layer}.engram.embed.{kind}": (rows, width, dtype)
++            for layer, rows in zip(geometry.layer_ids, geometry.num_embeddings, strict=True)
++            for kind, width, dtype in (("weight",256,"F8_E4M3"), ("scale",8,"F8_E8M0"))}
++    require(set(meta["planes"]) == set(want), "missing or unexpected table")
++    planes = {}
++    for name, (rows,width,dtype) in want.items():
++        item = meta["planes"][name]
++        require(item["shape"] == [rows,width] and item["dtype"] == dtype, name)
++        pieces = []
++        cursor = 0
++        for entry in item["parts"]:
++            start, count, off = (entry[key] for key in ("row","rows","offset"))
++            require(all(type(x) is int for x in (start,count,off)) and
++                    start == cursor and count > 0 and off >= 0, "gap, overlap or invalid part")
++            rel = Path(entry["file"])
++            require(not rel.is_absolute() and ".." not in rel.parts, "unsafe path")
++            path = (root / rel).resolve(strict=True)
++            require(path.is_relative_to(root) and path.is_file() and
++                    off + count*width <= path.stat().st_size, "bad file or range")
++            if verify:
++                h = hashlib.sha256()
++                with path.open("rb") as f:
++                    f.seek(off)
++                    left = count * width
++                    while left:
++                        data = f.read(min(left, 8 << 20))
++                        require(data, "unexpected EOF")
++                        h.update(data)
++                        left -= len(data)
++                require(h.hexdigest() == entry["sha256"], "part checksum mismatch")
++            cursor += count
++            pieces.append((start,cursor,path,off))
++        require(cursor == rows, "incomplete plane")
++        planes[name] = RowPlane(rows,width,tuple(pieces))
++    return planes
+--- a/hyperflare_recipes/recipes/deepseek41/recipe.py
++++ b/hyperflare_recipes/recipes/deepseek41/recipe.py
+@@ -225,7 +225,7 @@
+ 
+     def _allowed_vocabulary_parallel_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
+         if _sm89_group(context):
+-            return (8,)
++            return (4,8) if (__import__("os").getenv("ADA_LOOKUP")=="1" or __import__("os").getenv("ADA_DS10")=="1") else (8,)
+         sizes = list(self.vocabulary_parallel_world_sizes)
+         if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
+             sizes.append(3)
+@@ -275,7 +275,7 @@
+         if any(gpu.capability == (8, 9) for gpu in context.gpus):
+             if not _sm89_group(context):
+                 raise UsageError("DeepSeek V4.1 SM89 preparation requires a homogeneous TP8 group; select --gpus")
+-            sizes = tuple(size for size in sizes if size == 8)
++            sizes = tuple(size for size in sizes if size == (4 if is_trellismx else 8))
+         else:
+             sizes = tuple(size for size in sizes if size != 8)
+         is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
+@@ -351,7 +351,10 @@
+                     f"DeepSeek V4.1 EXL3 requires world size dividing moe_intermediate_size/128 "
+                     f"(got TP={exl3_world}; supported: 1, 2, 3, 6)"
+                 )
+-        tp8 = context.world_size == 8 or any(gpu.capability == (8, 9) for gpu in context.gpus)
++        ada_tmx = _sm89_group(context) and _trellismx_sidecar_bytes(context.checkpoint) is not None
++        if ada_tmx and (context.world_size not in (None,4) or self.multi_host or self.tiered_moe_offload.enabled or (self.speculation is not None and not ((__import__("os").getenv("ADA_LOOKUP")=="1" or __import__("os").getenv("ADA_DS10")=="1") and self.speculation.method=="dspark" and self.vocabulary_parallel_sampling)) or self.row_shard_prefill or self.row_shard_attention):
++            raise UsageError("SM89 TrellisMX requires TP4 single host, --no-mtp and fixed partition")
++        tp8 = context.world_size == 8 or (not ada_tmx and any(gpu.capability == (8, 9) for gpu in context.gpus))
+         if tp8 and (context.world_size not in (None, 8) or not _sm89_group(context)):
+             raise UsageError("DeepSeek V4.1 TP8 requires eight SM89 GPUs on one host")
+         if tp8:
+@@ -450,6 +453,8 @@
+ 
+     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
+         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
++        if context.world_size==4 and _sm89_group(context) and _trellismx_sidecar_bytes(context.checkpoint) is not None and __import__('os').environ.get('ADA_SM89_TP4'):
++            return 0
+         if (
+             _is_exl3_checkpoint(context.checkpoint)
+             and any(gpu.capability == (10, 3) for gpu in context.gpus)
+@@ -509,7 +514,11 @@
+             # Explicit --speculative-method dspark names the checkpoint integrated DSpark draft;
+             # preserve checkpoint-specific rank costs (such as EXL3/TrellisMX TP1/TP2 graph budgets).
+             costs = context.checkpoint.ranks[context.world_size]
+-        return super().adjust_rank_costs(costs, context)
++        costs=super().adjust_rank_costs(costs, context)
++        if context.world_size==4 and _sm89_group(context) and _trellismx_sidecar_bytes(context.checkpoint) is not None and __import__('os').environ.get('ADA_SM89_TP4'):
++            from dataclasses import replace as _replace
++            return _replace(costs,graph_bytes=1536<<20)
++        return costs
+ 
+     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+         if (
+@@ -569,6 +578,28 @@
+             if type(replicated) is not int or replicated < 0:
+                 raise ValueError("replicated_attention_bytes must return a non-negative integer")
+             return weights_bytes + replicated
++        if context.world_size == 4 and _trellismx_sidecar_bytes(context.checkpoint) is not None:
++            from ada_weights import host_layers
++            from pathlib import Path
++            import os
++            from safetensors import safe_open
++            per_rank=[]
++            for rank in range(4):
++                total=0
++                for layer in range(40):
++                    p=Path(os.environ['PACKED'])/f'l{layer:02d}r{rank}.safetensors'
++                    total+=p.stat().st_size
++                    if layer in host_layers():
++                        with safe_open(str(p),'pt') as f:
++                            total-=f.get_slice('payload').get_shape()[0]*4
++                per_rank.append(total)
++            weights_bytes += max(per_rank) - _trellismx_sidecar_bytes(context.checkpoint)//4
++            if os.getenv('ADA_DS10')=='1':
++                assert self.speculation.method=='dspark' and os.getenv('ADA_LOOKUP')=='0' and os.getenv('ADA_CS09')=='1'
++                folder=Path(os.environ['ARENA'])/('dspark10b'+os.environ['DBITS'])
++                cost=max(sum((folder/f'l{l}r{r}.safetensors').stat().st_size for l in range(3)) for r in range(4))
++                # Replace raw MXFP4 payload (retain scale overhead as margin), credit measured 522.68 MiB minimum saving.
++                weights_bytes += cost - (1620<<20) - (522<<20)
+         return weights_bytes
+ 
+     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
+@@ -719,8 +750,8 @@
+         device_bytes=device_bytes,
+         draft_bytes=replacement.draft_bytes,
+         scale_compressed_device_bytes={"csf": device_bytes},
+-        ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2)),
+-        plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2)),
++        ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2, 4)),
++        plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2, 4)),
+     )
+     return DeepSeek41Checkpoint(
+         **base_fields,
+@@ -753,7 +784,7 @@
+     # Repetition-penalty bounds enable measured use over prompt + output, matching vLLM/HF semantics.
+     sampling_defaults=SamplingDefaults(
+         temperature=1., top_p=1., top_k=-1,
+-        ranges={"repetition_penalty": SamplingRange(1., 1.1)},
++        ranges={"temperature": SamplingRange(0.01, 1.5), "repetition_penalty": SamplingRange(1., 1.1)},
+     ),
+     checkpoints=(
+         Checkpoint(
+--- a/hyperflare_recipes/recipes/deepseek41/weights.py
++++ b/hyperflare_recipes/recipes/deepseek41/weights.py
+@@ -98,7 +98,7 @@
+             # ~6.1 MB/rank (~3.7 us at 1.65 TB/s), less than a second AllGather (~4.5 us).
+             loader.load_linear_group(tuple(f"mtp.{i}.attn.wkv" for i in range(config.layers))),
+             loader.load_tensor("mtp.0.main_norm.weight"),
+-            loader.load_tensor(last + ".norm.weight"), loader.load_tensor(last + ".markov_head.embed.weight"),
++            loader.load_tensor(last + ".norm.weight"), (__import__("vmm12").share(loader.load_tensor(last + ".markov_head.embed.weight",temporary=True),loader.shard.rank) if __import__("os").getenv("ADA_VM12")=="1" else loader.load_tensor(last + ".markov_head.embed.weight")),
+             loader.load_padded_tensor(markov_name, rows=loader.shard.padded_partition(129280, alignment=64),
+                                       temporary=temporary) if vocabulary_parallel_sampling
+             else loader.load_tensor(markov_name, temporary=temporary),
+@@ -139,7 +139,12 @@
+                                  trellismx_source=trellismx_source) as loader:
+             if sharded_embedding and shard.world_size > 1:
+                 columns = slice(*shard.partition(config.text["hidden_size"], alignment=64))
+-                embedding = loader.load_tensor("embed.weight", extent=(slice(None), columns))
++                if __import__('os').getenv("ADA_EMB10")=="1":
++                    import lookup10
++                    assert shard.world_size==4
++                    embedding=lookup10.pack(loader.load_tensor("embed.weight",extent=(slice(None),columns),temporary=True))
++                else:
++                    embedding = loader.load_tensor("embed.weight", extent=(slice(None), columns))
+                 norm = loader.load_tensor("norm.weight")
+             else:
+                 embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
+@@ -164,8 +169,7 @@
+                     draft = replace(draft, markov_head=nvfp4_draft_head(draft.markov_head))
+                 elif markov_head_quantization == "fp8":
+                     draft = replace(draft, markov_head=fp8_markov_head(draft.markov_head))
+-            vision = ({name: loader.load_tensor(name) for name in loader._sources
+-                       if name.startswith(("vision.", "aligner.", "image_"))}
++            vision = (__import__('vision_peer').load(loader,shard,device)
+                       if config.vision is not None else None)
+             replicated_attention = (
+                 {i: loader.load_replicated_attention(i)
+@@ -187,6 +191,8 @@
+         annotate_deepseek41_weights(
+             result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
+         )
++        import inventory13
++        inventory13.audit(result)
+         return result
+ 
+ 
+@@ -377,9 +383,17 @@
+                 layer=layer,
+                 draft=draft,
+             )
++        if draft and __import__("os").getenv("ADA_DS10")=="1":
++            assert self.shard.world_size==4 and self.trellismx_source is not None and len(prefixes)==128
++            assert tuple(interval)==(self.shard.rank*576,(self.shard.rank+1)*576)
++            import draft10
++            return draft10.load(layer,self.shard.rank,self.device)
+         if not draft and self.trellismx_source is not None:
+             if layer is None:
+                 raise ValueError("load_experts requires layer index when loading TrellisMX sidecars")
++            if self.shard.world_size == 4 and torch.cuda.get_device_capability(self.device)==(8,9):
++                from ada_weights import load
++                return load(layer, self.shard.rank, self.device)
+             from .trellismx import load_ds41_trellis_experts
+ 
+             return load_ds41_trellis_experts(
+@@ -417,6 +431,7 @@
+                     or name.startswith(("vision.", "aligner.", "image_"))
+                     or name in ("embed.weight", "norm.weight", "head.weight",
+                                 "head.trellis", "head.suh", "head.svh", "head.mul1"))
++                and not (__import__("os").getenv("ADA_DS10")=="1" and name.startswith("mtp.") and ".ffn.experts." in name)
+                 and ".engram.embed." not in name
+                 and not (self.trellismx_source is not None
+                          and name.startswith("layers.") and ".ffn.experts." in name)}
+@@ -441,7 +456,7 @@
+         heads = first * 8 * 512, last * 8 * 512
+         groups = first * 1024, last * 1024
+         result = {
+-            "qkv_a": self.load_linear_group((attn + ".wq_a", attn + ".wkv")),
++            "qkv_a": (__import__('qkv12').load(self,attn) if not draft and __import__('os').getenv('ADA_QKV12')=='1' else self.load_linear_group((attn + ".wq_a", attn + ".wkv"))),
+             "q_b": self.load_linear_group((attn + ".wq_b",), row_ranges=(heads,), pad=True),
+             "output": self.load_attention_output(attn, groups, pad=True),
+             "q_norm": self.load_tensor(attn + ".q_norm.weight"),
+@@ -511,7 +526,8 @@
+             expert_trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
+             if expert_trellis is None:
+                 raise ValueError(f"{ffn}: EXL3 MUL1 preparation did not retain TrellisWeightState")
+-        routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight"),
++        routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight",
++            extent=(slice(shard.rank*96,(shard.rank+1)*96),slice(None)) if not draft and __import__('os').getenv('ADA_ROUTER12')=='1' else None),
+             self.load_tensor(ffn + ".gate.bias"), experts, shared,
+             self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None,
+             expert_trellis=expert_trellis)
+@@ -970,7 +986,7 @@
+ 
+     def _annotate_layer(layer: LayerWeights, *, draft: bool) -> None:
+         attn = layer.attention
+-        _annotate_tree(attn["qkv_a"], replicated)
++        _annotate_tree(attn["qkv_a"], opaque if not draft and __import__('os').getenv('ADA_QKV12')=='1' else replicated)
+         _annotate_mxfp8_dim0(attn["q_b"], lcm_shards, my_shards, unpadded=unpadded_groups)
+         output = attn["output"]
+         _annotate_wo_a(
+@@ -995,7 +1011,7 @@
+                 _annotate_tree(attn[key], replicated)
+ 
+         exp = layer.experts
+-        annotate_partition(exp.router, replicated)
++        annotate_partition(exp.router, opaque if not draft and __import__('os').getenv('ADA_ROUTER12')=='1' else replicated)
+         annotate_partition(exp.correction, replicated)
+         if exp.vision_correction is not None:
+             annotate_partition(exp.vision_correction, replicated)

@@ -1,0 +1,260 @@
+{
+  "sha": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+  "siblings": [
+    {
+      "rfilename": "LICENSE",
+      "size": 1084,
+      "blobId": "d62e3bef9f054f21b7fc616365850fbf879a99ff"
+    },
+    {
+      "rfilename": "chat_template.jinja",
+      "size": 17077,
+      "blobId": "5498381d08fde2c6fcec130b64e887be3643e99d"
+    },
+    {
+      "rfilename": "config.json",
+      "size": 3311,
+      "blobId": "09917a9139b22d5bf8be52132787f435147b1020"
+    },
+    {
+      "rfilename": "encoding/README.md",
+      "size": 12901,
+      "blobId": "b3955ccca330bf04885a5033d2eeb88fcd965cfc"
+    },
+    {
+      "rfilename": "encoding/encoding.py",
+      "size": 43858,
+      "blobId": "0aad41765a1828cdb11b0fe80e3cb80fd335b8ea"
+    },
+    {
+      "rfilename": "encoding/test_encoding.py",
+      "size": 24139,
+      "blobId": "6106636596920bf30b1a0a99179c34016794cacf"
+    },
+    {
+      "rfilename": "encoding/tests/test_input_1.json",
+      "size": 2761,
+      "blobId": "c7435727e24c5f7b5cf28b470cf03814101eb37a"
+    },
+    {
+      "rfilename": "encoding/tests/test_input_2.json",
+      "size": 527,
+      "blobId": "132bb05a51e79204324f160cfde2880b5d0077ba"
+    },
+    {
+      "rfilename": "encoding/tests/test_input_3.json",
+      "size": 2554,
+      "blobId": "6d2612113c71fb9a897255ec694b7b8a41d0432b"
+    },
+    {
+      "rfilename": "encoding/tests/test_input_4.json",
+      "size": 712,
+      "blobId": "86cd1f0a68075a412654ea10f9558c69162b271a"
+    },
+    {
+      "rfilename": "encoding/tests/test_input_5.json",
+      "size": 1143,
+      "blobId": "2a2fa6a89e8118e896ec47abcc5bda30789e6532"
+    },
+    {
+      "rfilename": "encoding/tests/test_output_1.txt",
+      "size": 2476,
+      "blobId": "3dc9bfe936d251bf69f6db738d1302bfa8c4c705"
+    },
+    {
+      "rfilename": "encoding/tests/test_output_2.txt",
+      "size": 294,
+      "blobId": "78eb6be5de6f3cda7c5065b3c3bd01bac28ef1dc"
+    },
+    {
+      "rfilename": "encoding/tests/test_output_3.txt",
+      "size": 2481,
+      "blobId": "90b2b6b74beaa471dfbbba1d7e7a5eb88c9e7da0"
+    },
+    {
+      "rfilename": "encoding/tests/test_output_4.txt",
+      "size": 574,
+      "blobId": "efad296eb4ff95754f322476db4d26e72682a586"
+    },
+    {
+      "rfilename": "encoding/tests/test_output_5.txt",
+      "size": 408,
+      "blobId": "a130bcc2c5682c94b6fd5194def54209f1794939"
+    },
+    {
+      "rfilename": "inference/README.md",
+      "size": 2029,
+      "blobId": "e0b1d6ddfb4ab06a0dc9b4542826e6d7aa07a77c"
+    },
+    {
+      "rfilename": "inference/config.json",
+      "size": 1982,
+      "blobId": "7a915cc69e21abbc6d7fb939cef5d09c72aa0d24"
+    },
+    {
+      "rfilename": "inference/convert.py",
+      "size": 9458,
+      "blobId": "61bd2943648920ce599c4c86dc9bf6316e152fe8"
+    },
+    {
+      "rfilename": "inference/engram.py",
+      "size": 8138,
+      "blobId": "a36bc6c6b8cbf2d3dbac850863c23b55a7ecb5c7"
+    },
+    {
+      "rfilename": "inference/examples/example.txt",
+      "size": 332,
+      "blobId": "9200d36c90f601c0648ee23279abbb29b2228f13"
+    },
+    {
+      "rfilename": "inference/examples/example_harmony.json",
+      "size": 2156,
+      "blobId": "fae1c2608f8e5b980fcc9dc311cda8e345ecde1c"
+    },
+    {
+      "rfilename": "inference/examples/images/carrots.jpeg",
+      "size": 212495,
+      "lfs": {
+        "sha256": "5df896a4a07e127281c60fc957f8b3d73f4735b3258a0bf762b4383557f8fa9a",
+        "size": 212495,
+        "pointerSize": 131
+      },
+      "blobId": "3b0226496452fe654ec305a3a42ef9a95cf47cfe"
+    },
+    {
+      "rfilename": "inference/examples/images/corn.jpeg",
+      "size": 56122,
+      "lfs": {
+        "sha256": "251fe7ad58f44db139a6af5ed489e027eca93ae60878b83f3e709c7d6f0112a1",
+        "size": 56122,
+        "pointerSize": 130
+      },
+      "blobId": "6da7293d49dd0949bb5e9337f96090eb2025adf1"
+    },
+    {
+      "rfilename": "inference/generate.py",
+      "size": 8781,
+      "blobId": "f33a09951cefea7584d477101a3dc50cb053cb79"
+    },
+    {
+      "rfilename": "inference/image_processor.py",
+      "size": 7927,
+      "blobId": "b7ae3ba9e157af2d89c2efb3da54293bc44b52df"
+    },
+    {
+      "rfilename": "inference/kernel.py",
+      "size": 23790,
+      "blobId": "6fa7bd5aafbe1bc62887080963cc9fdd838d89f5"
+    },
+    {
+      "rfilename": "inference/model.py",
+      "size": 61669,
+      "blobId": "46cc8310bb64852f3c36c9cc5dd13d47acabf6ee"
+    },
+    {
+      "rfilename": "inference/requirements.txt",
+      "size": 98,
+      "blobId": "0ac24b86509757adc25e0d7518b16fffbf81a5b1"
+    },
+    {
+      "rfilename": "inference/run.sh",
+      "size": 1759,
+      "blobId": "e2d52080a88d3053d963bac4bba75116ce73aed4"
+    },
+    {
+      "rfilename": "inference/vision.py",
+      "size": 4457,
+      "blobId": "77af0bdef9f4649edebac2876cd1df50a147ce98"
+    },
+    {
+      "rfilename": "model-00001-of-00048.safetensors",
+      "size": 148030088,
+      "lfs": {
+        "sha256": "17a6baca72a616b1de7f0764b0a28795d8478f4e87542b98a3255916963afab5",
+        "size": 148030088,
+        "pointerSize": 134
+      },
+      "blobId": "c8aa56b0c331bed492316cd339805e83c2835902"
+    },
+    {
+      "rfilename": "model-00002-of-00048.safetensors",
+      "size": 1323858272,
+      "lfs": {
+        "sha256": "c388fc7b24d9ebb91ce7867ddb3209aa3f198313b0db24f9f393ede6f1b9ada6",
+        "size": 1323858272,
+        "pointerSize": 135
+      },
+      "blobId": "0d70f9a9285d55838b309409d770abd6ac1b80ee"
+    },
+    {
+      "rfilename": "model-00043-of-00048.safetensors",
+      "size": 1323837624,
+      "lfs": {
+        "sha256": "e9de22078362651dfacdf0ecebff2699c33653983446eef678b522227479dedc",
+        "size": 1323837624,
+        "pointerSize": 135
+      },
+      "blobId": "db63853bde2f4dfea2be9ec37bd7a1e48a24e919"
+    },
+    {
+      "rfilename": "model-00044-of-00048.safetensors",
+      "size": 2652728736,
+      "lfs": {
+        "sha256": "bcd15715bae3ddf00fd24d85e3291785a61de8bedaf987edc0ee44c7ca70baf1",
+        "size": 2652728736,
+        "pointerSize": 135
+      },
+      "blobId": "d0891d3c6980c091ea93368b6ee91c75c44de215"
+    },
+    {
+      "rfilename": "model-00045-of-00048.safetensors",
+      "size": 2573998176,
+      "lfs": {
+        "sha256": "03776448a589f3c54040c13992d6861c9a97863c06f9e3e1e6594bc789b51d6e",
+        "size": 2573998176,
+        "pointerSize": 135
+      },
+      "blobId": "bd4a10b42ed2de388b159eb5a7609108f679b828"
+    },
+    {
+      "rfilename": "model-00046-of-00048.safetensors",
+      "size": 2706402896,
+      "lfs": {
+        "sha256": "2e165d944b2cbec1792e8187f938c2e14fdb4e8e38c6361b989050702e1914d1",
+        "size": 2706402896,
+        "pointerSize": 135
+      },
+      "blobId": "82177135ea7b7e8bc2d37b9414b93a03f759a211"
+    },
+    {
+      "rfilename": "model-00047-of-00048.safetensors",
+      "size": 101535150936,
+      "lfs": {
+        "sha256": "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf",
+        "size": 101535150936,
+        "pointerSize": 137
+      },
+      "blobId": "09f6c36d8715df9ddaee03f1f3b075973899ecf9"
+    },
+    {
+      "rfilename": "model-00048-of-00048.safetensors",
+      "size": 101537926640,
+      "lfs": {
+        "sha256": "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead",
+        "size": 101537926640,
+        "pointerSize": 137
+      },
+      "blobId": "fea5727fa383b877274c8fb9a1044e610a038dbd"
+    },
+    {
+      "rfilename": "tokenizer.json",
+      "size": 6367257,
+      "blobId": "6a15814dd25c934028034531da744c689f87ff21"
+    },
+    {
+      "rfilename": "tokenizer_config.json",
+      "size": 801,
+      "blobId": "f3dad388a2bbfd6a8605bd02754acd86d9ca5112"
+    }
+  ]
+}

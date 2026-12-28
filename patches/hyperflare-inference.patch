@@ -1,0 +1,592 @@
+--- a/helios/src/engram/prepared.rs
++++ b/helios/src/engram/prepared.rs
+@@ -50,6 +50,7 @@
+ /// delivery staging and CUDA events belong to each rank's native binding.
+ pub struct PreparedTables {
+     index: Arc<Index>,
++    disk: Option<Vec<Arc<File>>>,
+     data: Vec<(Arc<reader::Resident>, Option<Arc<reader::Resident>>)>,
+ }
+ 
+@@ -136,10 +137,47 @@
+         Ok(Arc::new(Index { tables }))
+     }
+ 
++    // Optional Linux SSD delivery for the in-process runner. Never map or
++    // copy the complete table. Every rank resolves its own checkpoint spans.
++    fn disk_tables(vocabulary: usize, sources: &[TableSource]) -> Result<Self> {
++        let mut index = Self::index(vocabulary, sources)?;
++        let mut files = Vec::new();
++        let mut plane = |src: &PlaneSource| -> Result<Plane> {
++            let mut spans = Vec::new();
++            for s in &src.segments {
++                let f = crate::os::direct_file(&s.path, false)
++                    .map_err(|e| format!("open SSD Engram span: {e}"))?;
++                if f.metadata().map_err(|e|format!("stat SSD Engram span: {e}"))?.len() < s.offset + s.nbytes as u64 {
++                    return Err("truncated SSD Engram span".into());
++                }
++                spans.push(reader::PlaneSegment {file: files.len(), offset:s.offset, nbytes:s.nbytes});
++                files.push(Arc::new(f));
++            }
++            Plane::from_segments(spans, src.row_bytes)
++        };
++        for (table, src) in Arc::get_mut(&mut index).unwrap().tables.iter_mut().zip(sources) {
++            table.planes.weights = plane(&src.weights_plane)?;
++            table.planes.scales = src.scales.as_ref().map(|(s,_)| plane(s)).transpose()?;
++        }
++        eprintln!("ENGRAM_DISK_READY {} spans, no resident tables", files.len());
++        Ok(Self { index, disk: Some(files), data: Vec::new() })
++    }
++
++    fn disk_reader(files: &[Arc<File>], planes: &Planes, rows: usize,
++                   stats: Arc<super::Stats>, numa: Option<u32>) -> Result<reader::Reader> {
++        reader::Reader::from_files_with_progress_cancel_on_node(
++            files, planes, false, 0, rows, stats, 1, false,
++            crate::os::ThpAdvice::Default, 1, None, None, None, None, numa)
++            .map(|r| r.with_numa_node(numa))
++    }
++
+     /// Load checkpoint spans once into sealed RAM-backed files. Serving never
+     /// opens or reads the checkpoint files after this constructor succeeds.
+     pub fn load(vocabulary: usize, sources: &[TableSource]) -> Result<Self> {
+         let index = Self::index(vocabulary, sources)?;
++        if std::env::var("DS_ENGRAM").as_deref() == Ok("disk") {
++            return Self::disk_tables(vocabulary, sources);
++        }
+         let load_plane = |source: &PlaneSource, plane: &Plane| -> Result<Arc<reader::Resident>> {
+             let segments = source
+                 .segments
+@@ -163,7 +201,7 @@
+                 .transpose()?;
+             data.push((weights, scales));
+         }
+-        Ok(Self { index, data })
++        Ok(Self { index, disk: None, data })
+     }
+ 
+     /// Map shared resident planes received during rank setup. The caller keeps
+@@ -206,7 +244,7 @@
+                 .transpose()?;
+             data.push((weights, scales));
+         }
+-        Ok(Self { index, data })
++        Ok(Self { index, disk: None, data })
+     }
+ 
+     /// Borrowed file descriptors, ordered by table and then weight/scale plane.
+@@ -315,14 +353,19 @@
+         }
+         let stats = Arc::new(super::Stats::default());
+         let numa_node = crate::numa::device_numa_node(manifest.device);
+-        let readers = self
++        let readers = if let Some(files) = &self.disk {
++            self.index.tables.iter().map(|t| {
++                let rows = tokens.checked_mul(t.heads).ok_or("disk row count overflow")?;
++                Self::disk_reader(files, &t.planes, rows, stats.clone(), numa_node)
++            }).collect::<Result<Vec<_>>>()?
++        } else { self
+             .data
+             .iter()
+             .map(|(weights, scales)| {
+                 reader::Reader::resident(weights.clone(), scales.clone(), stats.clone())
+                     .with_numa_node(numa_node)
+             })
+-            .collect();
++            .collect() };
+         Ok(Binding {
+             shared: Shared::with_readers(
+                 self.index.clone(),
+@@ -345,6 +388,73 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn tp4_disk_segments_match_reference() {
++        let root =
++            std::env::temp_dir().join(format!("helios-ssd-probe-{}", std::process::id()));
++        std::fs::create_dir_all(&root).unwrap();
++        let first = root.join("weights.bin");
++        let second = root.join("scales.bin");
++        let weights: Vec<_> = (0..9000).map(|i| (i * 13 + (i / 256) * 17) as u8).collect();
++        let scales: Vec<_> = (0..1000).map(|i| (i * 17) as u8).collect();
++        std::fs::write(&first, &weights).unwrap();
++        std::fs::write(&second, &scales).unwrap();
++        let sources = [TableSource {
++            weights_plane: PlaneSource {
++                segments: vec![
++                    SourceSegment {
++                        path: first.clone(),
++                        offset: 37 + 4096,
++                        nbytes: 4096,
++                    },
++                    SourceSegment {
++                        path: first,
++                        offset: 37,
++                        nbytes: 4096,
++                    },
++                ],
++                row_bytes: 256,
++            },
++            heads: 24,
++            weights: "weights".into(),
++            scales: Some((
++                PlaneSource {
++                    segments: vec![
++                        SourceSegment {
++                            path: second.clone(),
++                            offset: 43 + 128,
++                            nbytes: 128,
++                        },
++                        SourceSegment {
++                            path: second,
++                            offset: 43,
++                            nbytes: 128,
++                        },
++                    ],
++                    row_bytes: 8,
++                },
++                "scales".into(),
++            )),
++            hashes: "hashes".into(),
++            event: "ready".into(),
++            request: Some("requests".into()),
++        }];
++        let peer = PreparedTables::disk_tables(129280, &sources).unwrap();
++        assert!(peer.descriptors().is_empty());
++        let mut reader = PreparedTables::disk_reader(peer.disk.as_ref().unwrap(), &peer.index.tables[0].planes, 32, Arc::default(), None).unwrap();
++        let mut output = vec![0; 3 * (256 + 8)];
++        reader
++            .gather(&peer.index.tables[0].planes, &[31, -1, 0], &mut output)
++            .unwrap();
++        assert_eq!(&output[..256], &weights[37 + 15 * 256..37 + 16 * 256]);
++        assert_eq!(&output[256..512], &[0; 256]);
++        assert_eq!(&output[512..768], &weights[37 + 16 * 256..37 + 17 * 256]);
++        assert_eq!(&output[768..776], &scales[43 + 15 * 8..43 + 16 * 8]);
++        assert_eq!(&output[776..784], &[0; 8]);
++        assert_eq!(&output[784..], &scales[43 + 16 * 8..43 + 17 * 8]);
++        std::fs::remove_dir_all(root).unwrap();
++    }
+ 
+     #[test]
+     fn separate_checkpoint_planes_are_shared_without_reopening_sources() {
+--- a/helios/src/scheduler/checkpoints.rs
++++ b/helios/src/scheduler/checkpoints.rs
+@@ -698,7 +698,46 @@
+ }
+ 
+ impl LiveRequest {
++    fn anchor25_plain(&self)->bool {
++        static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
++        *ON.get_or_init(||std::env::var("DS25_ANCHOR").as_deref()==Ok("1"))
++            && self.scoped_anchor25 && self.prompt_tokens>=65536 && self.inbound_reused_tokens==0
++            && !self.prompt_logprobs && self.prefill_spans.is_empty() && self.image_slot.is_none()
++            && self.conditioned_inputs_ready && self.conditioned_features.as_ref().is_none_or(Vec::is_empty)
++            && self.conditioned_windows.is_empty()
++            && !self.grammar_constrained && !self.preserve_message_anchor
++    }
++    pub(super) fn anchor25_reuse(&self)->bool {
++        self.anchor25_plain() && self.prefix.is_some() && self.admission_reused_tokens>=65024
++            && self.admission_reused_tokens<=self.prompt_tokens as u64
++            && self.prompt_tokens-self.admission_reused_tokens as usize<=256
++    }
+     pub(super) fn checkpoint_anchor(&self) -> usize {
++        // Never synthesize a hit. Protect a verified, GPU-local prefix when only a
++        // short tail changed; keep anchors independent of the changing final question.
++        if self.anchor25_reuse() { return self.admission_reused_tokens as usize; }
++        if self.anchor25_plain() {
++            let cut=(self.prompt_tokens-64)/128*128;
++            if self.checkpoint_endpoint_eligible(cut) &&
++               !self.message_boundaries.iter().any(|&e| e>=cut && e+64<=self.prompt_tokens) {
++                return cut;
++            }
++        }
++
++        // Keep an eligible full text chunk before the final query. The ordinary
++        // checkpoint path still prices, snapshots and matches actual token history.
++        static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        if *ENABLE.get_or_init(|| std::env::var("ADA_TAIL14").as_deref() == Ok("1"))
++            && self.prompt_tokens >= 4096 && !self.prompt_logprobs
++            && self.prefill_spans.is_empty() && self.image_slot.is_none()
++            && self.conditioned_features.is_none() && self.conditioned_windows.is_empty()
++            && !self.grammar_constrained && !self.preserve_message_anchor {
++            let cut = (self.prompt_tokens - 128) / 1024 * 1024;
++            if self.checkpoint_endpoint_eligible(cut) &&
++               !self.message_boundaries.iter().any(|&e| e >= cut && e + 128 <= self.prompt_tokens) {
++                return cut;
++            }
++        }
+         self.message_boundaries
+             .iter()
+             .rev()
+@@ -1178,6 +1217,12 @@
+         tests::SELECTIONS.set(tests::SELECTIONS.get() + 1);
+         let mut accounting = request.checkpoints.clone();
+         let start = Self::prefill_cursor(request);
++        if request.anchor25_reuse() {
++            accounting.cuts.clear();
++            accounting.reserved_ns=0;
++            return (accounting,false,false);
++        }
++
+         if accounting
+             .cuts
+             .iter()
+@@ -1787,6 +1832,8 @@
+         handle: RequestHandle,
+     ) -> Result<Option<SnapshotId>> {
+         let request = self.request(handle)?;
++        if request.anchor25_reuse() { return Ok(None); }
++
+         if self.limits.snapshots == 0 {
+             return Ok(None);
+         }
+--- a/helios/src/scheduler/policy.rs
++++ b/helios/src/scheduler/policy.rs
+@@ -3776,6 +3776,171 @@
+         let ordinary_count = self.prune_padding(&mut candidates);
+         let compare = |a: &Candidate, b: &Candidate| self.compare_candidates(a, b);
+         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
++        // Serve already-arrived small suffixes before more decode for an early
++        // all-long cohort. No timer, waiting for future arrivals or fabricated plan.
++        static JOIN:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
++        let ordinary=if *JOIN.get_or_init(||std::env::var("DS25_JOIN").as_deref()==Ok("1"))
++            && matches!(self.limits.request_slots,4|8) && ordinary.kind==GraphKind::Speculative
++            && self.slots.iter().filter_map(|s|s.request.as_ref()).all(|q|
++                q.prompt_tokens>=65536 && q.generated_tokens<=48 && !q.grammar_constrained
++                && !q.prompt_logprobs && q.image_slot.is_none()) {
++            candidates[..ordinary_count].iter().filter(|c|
++                matches!(c.kind,GraphKind::Restore|GraphKind::Resume|GraphKind::Prefill|GraphKind::TerminalPrefill)
++                && bits(c.mask).all(|i|self.slots[i].request.as_ref().is_some_and(|q|
++                   q.admission_reused_tokens>=65024 && q.prompt_tokens.saturating_sub(q.admission_reused_tokens as usize)<=256
++                   && q.generated_tokens==0 && q.pending==0)))
++                .max_by(|a,b|compare(a,b)).copied().unwrap_or(ordinary)
++        } else {ordinary};
++
++        // TP4 DSpark: if all active requests can decode together, prefer a matching
++        // verified graph over serial singletons. No new graph, mask, draft or KV plan.
++        static COHORT14: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let ordinary = if *COHORT14.get_or_init(|| std::env::var("ADA_COHORT14").as_deref()==Ok("1"))
++            && matches!(self.limits.request_slots,4|8) && ordinary.kind == GraphKind::Speculative
++            && candidates[..ordinary_count].iter().all(|c| matches!(c.kind,GraphKind::Decode|GraphKind::Speculative)) {
++            let mut ready = 0u64;
++            let mut clean = true;
++            for (i,slot) in self.slots.iter().enumerate() {
++                if let Some(q) = slot.request.as_ref() {
++                    if q.phase != RequestPhase::Decode || !self.eligible(q) || q.grammar_constrained || q.prompt_logprobs {
++                        clean = false; break;
++                    }
++                    ready |= 1u64 << i;
++                }
++            }
++            if clean && matches!(ready.count_ones(), 2 | 4) && ordinary.mask != ready {
++                candidates[..ordinary_count].iter().filter(|c| c.mask==ready && c.kind==GraphKind::Speculative
++                    && c.batch==ready.count_ones() as usize && c.capacity==5 && c.draft_tokens==4)
++                    .max_by(|a,b| compare(a,b)).copied().unwrap_or(ordinary)
++            } else { ordinary }
++        } else { ordinary };
++
++
++        // Only change the choice among eligible, pre-priced plans. Do not bypass
++        // admission, KV limits, learned refresh, acceptance probes or rollback.
++        static CFG25: std::sync::OnceLock<(u32,Option<String>,bool)>=std::sync::OnceLock::new();
++        let cfg=CFG25.get_or_init(|| (
++            std::env::var("DS25_FLAGS").ok().and_then(|s|s.parse().ok()).unwrap_or(0),
++            std::env::var("DS25_LAB_FILE").ok(),std::env::var_os("DS25_TRACE").is_some()));
++        let ordinary = if (cfg.0!=0 || cfg.1.is_some() || cfg.2) && matches!(self.limits.request_slots,4|8)
++            && self.speculative_fixed_width.is_none() && ordinary.kind==GraphKind::Speculative
++            && ordinary.capacity==5 && candidates[..ordinary_count].iter()
++                .all(|c| matches!(c.kind,GraphKind::Decode|GraphKind::Speculative)) {
++            let flags=cfg.1.as_ref().and_then(|p| std::fs::read_to_string(p).ok())
++                .and_then(|s|s.trim().parse::<u32>().ok()).unwrap_or(cfg.0);
++            let mut ready=0u64;
++            let mut clean=true;
++            let mut min_prompt=usize::MAX;
++            let mut min_left=u64::MAX;
++            let mut total=[0.0f64;4];
++            let mut age=0u64;
++            let mut reused=0u64;
++            let mut info=0.0;
++            for (i,slot) in self.slots.iter().enumerate() {
++                if let Some(q)=slot.request.as_ref() {
++                    if q.phase!=RequestPhase::Decode || !self.eligible(q) || q.grammar_constrained
++                        || q.prompt_logprobs || q.image_slot.is_some() {clean=false;break;}
++                    ready|=1u64<<i;
++                    min_prompt=min_prompt.min(q.prompt_tokens);
++                    min_left=min_left.min((q.max_new_tokens as u64).saturating_sub(q.generated_tokens as u64).saturating_sub(self.pending_ceiling(q) as u64));
++                    age+=q.acceptance.rounds();
++                    reused+=q.admission_reused_tokens;
++                    info+=q.acceptance.information(3,q.generated_tokens);
++                    for (j,p) in q.acceptance.curve(q.generated_tokens,false).into_iter().take(4).enumerate(){total[j]+=p;}
++                }
++            }
++            let n=ready.count_ones() as usize;
++            if !clean || n==0 || self.submissions.len()>=2 {ordinary} else {
++                let full=|p:usize| candidates[..ordinary_count].iter().filter(|c|
++                    c.mask==ready && c.kind==GraphKind::Speculative && c.capacity==5 &&
++                    c.batch==if n==5 || n==6 {6} else {n.next_power_of_two()} && c.packed_token_capacity==p)
++                    .max_by(|a,b|compare(a,b)).copied();
++                let mut cur=ordinary;
++                if flags&1!=0 && cur.mask!=ready && n>=2 {
++                    if let Some(c)=candidates[..ordinary_count].iter().filter(|c|
++                        c.mask==ready && c.kind==GraphKind::Speculative && c.capacity==5)
++                        .max_by(|a,b|compare(a,b)).copied() {
++                        if c.rate.score>=cur.rate.score*0.86 {cur=c;}
++                    }
++                }
++                let long=min_prompt>=65536;
++                let deep=if n<=4 {full(if n==3 {20} else {n*5})} else {None};
++                let narrow=full(match n {1|2=>4,_=>12});
++                let mut profit=0.0;
++                if cur.mask==ready && min_left>=5 {
++                    if let (Some(d),Some(t))=(deep,narrow) {
++                        // Estimate marginal verification yield using observed request-local
++                        // prefix survival. Cost is cohort/shape specific, including KV.
++                        let k=t.packed_token_capacity/n-1;
++                        let base=n as f64+total[..k].iter().sum::<f64>();
++                        let extra=total[k..].iter().sum::<f64>();
++                        let cost = |c:Candidate| if flags&8192!=0 {
++                            self.costs.decode_duration_key(c.cost_key(),self.cohort_kv(ready))
++                                .filter(|&v|v>0).unwrap_or(c.duration_ns)
++                        } else {c.duration_ns};
++                        let ratio=cost(d) as f64/cost(t).max(1) as f64;
++                        profit=(1.0+extra/base)/ratio;
++                        let adaptive=(long && flags&2!=0) || (n==3 && flags&4!=0)
++                           || (n==4 && flags&8!=0) || (!long && n<=2 && flags&16!=0);
++                        if adaptive && d.draft_tokens==4 && !self.is_unmeasured_candidate(d)
++                            && !self.is_unmeasured_candidate(t) && ratio>0.65 && ratio<2.0 {
++                            let trial=age<8*n as u64 || (info<2.0*n as f64 && (age/n as u64)%24<3);
++                            if (trial && long) || profit>1.025 || (long && profit>0.975 && total[2]>0.32*n as f64) {
++                                cur=d;
++                            } else if profit<0.93 && age>=16*n as u64 && info>=3.0*n as f64 && n!=2 {
++                                cur=t;
++                            }
++                        }
++                        if flags&16384!=0 && long && n==1 && d.draft_tokens==4 {
++                            // Gather evidence for D4 even when the narrow graph monopolizes the history.
++                            if age<12 || total[2]>=0.30 && (total[3]>0.23 || info<3.0) || age%32==0 {
++                                cur=d;
++                            }
++                        }
++                        if flags&(32u32<<(n-1))!=0 {cur=d;}
++                        if flags&(512u32<<(n-1))!=0 {cur=t;}
++                    }
++                }
++                // Compare the physical 12/15/20 frontier at the same live mask.
++                // Price the best feasible prefix ranks; no reordering of GPU tokens.
++                if n>=3 && cur.mask==ready && min_left>=5 && flags&229376!=0 {
++                    if let Some(mid)=full(15) {
++                        if flags&131072!=0 && age>=4*n as u64 {
++                            let mut marginal=[0.0f64;16];
++                            let mut count=0;
++                            for slot in bits(ready) {
++                                let q=self.slots[slot].request.as_ref().unwrap();
++                                for p in q.acceptance.curve(q.generated_tokens,false).into_iter().take(4) {
++                                    marginal[count]=p;
++                                    count+=1;
++                                }
++                            }
++                            marginal[..count].sort_unstable_by(|a,b|b.total_cmp(a));
++                            let predicted=|c:Candidate| {
++                                let take=c.packed_token_capacity.saturating_sub(n).min(count);
++                                let duration=self.costs.decode_duration_key(c.cost_key(),self.cohort_kv(ready))
++                                    .filter(|&v|v>0).unwrap_or(c.duration_ns);
++                                (n as f64 + marginal[..take].iter().sum::<f64>())/duration.max(1) as f64
++                            };
++                            if cur.packed_token_capacity>=12 && !self.is_unmeasured_candidate(cur) {
++                                let mut best=cur;
++                                for c in [narrow,Some(mid),deep].into_iter().flatten() {
++                                    if !self.is_unmeasured_candidate(c) && predicted(c)>predicted(best) {best=c;}
++                                }
++                                if predicted(best)>1.025*predicted(cur) {cur=best;}
++                            }
++                        }
++                        if (n==3 && flags&32768!=0) || (n==4 && flags&65536!=0) {cur=mid;}
++                    }
++                }
++                if cfg.2 && (ordinary.mask!=ready || self.submitted.0%5==0 || cur.packed_token_capacity!=ordinary.packed_token_capacity) {
++                    eprintln!("PICK25 {} {} {} {} {} {} {} {} {} {} {} {} {:.3} {:.2} {:.2} {:.2} {:.2} {:.2}",
++                        self.submitted.0,flags,ready,ordinary.mask,ordinary.packed_token_capacity,cur.mask,cur.packed_token_capacity,
++                        age,min_left,reused,deep.map_or(0,|c|c.duration_ns),narrow.map_or(0,|c|c.duration_ns),profit,info,total[0],total[1],total[2],total[3]);
++                }
++                cur
++            }
++        } else {ordinary};
+         if self.is_unmeasured_candidate(ordinary) {
+             return self.available_plan_inner(
+                 ordinary,
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -275,6 +275,7 @@
+ }
+ 
+ pub struct LiveRequest {
++    scoped_anchor25: bool,
+     pub image_slot: Option<usize>,
+     conditioned_features: Option<Vec<std::ops::Range<usize>>>,
+     conditioned_inputs_ready: bool,
+@@ -2521,6 +2522,8 @@
+         let request = self.request_mut(handle)?;
+         request.preempted = preempted;
+         request.phase = RequestPhase::Finishing;
++        // A client stop can finish through this side path. Preserve preemption snapshots.
++        if !preempted && request.anchor25_reuse() { return Ok(()); }
+         if request.consumed_tokens <= request.prefix_tokens
+             || request.error_code.is_some()
+             || request.deferred_prefill
+@@ -2856,6 +2859,9 @@
+         let message_boundaries = spec.message_boundaries;
+         self.slots[slot].generation = generation;
+         self.slots[slot].request = Some(LiveRequest {
++            scoped_anchor25: (self.limits.prefill_chunk_size==1024 && self.limits.max_active==4 || matches!(self.limits.prefill_chunk_size,512|1024) && self.limits.max_active==8)
++                && (self.limits.snapshots==8 || self.limits.max_active==8 && matches!(self.limits.snapshots,12|16|20)) && self.capabilities.page_tokens==128
++                && self.policy.checkpoint_extra_work_fraction>0.0,
+             image_slot: None,
+             conditioned_features: None,
+             conditioned_inputs_ready: true,
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -4449,7 +4449,29 @@
+                 self.scheduler.acceptance_credit_ns()
+             } else { self.scheduler.refresh_credit_ns() },
+         );
++
++        static HEAD25:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
++        if kind!=GraphKind::Speculative && *HEAD25.get_or_init(||std::env::var_os("DS25_TRACE").is_some()) {
++            let s=&measured_step;
++            eprintln!("HEAD25 {} {:?} {} {} {} {} {}",completion.fence.0,kind,s.token_capacity,
++                s.lanes.iter().fold(0u64,|m,l|m|(1u64<<l.request.slot)),
++                s.lanes.iter().map(|l|l.start_position).max().unwrap_or(0),
++                s.lanes.iter().map(|l|l.tokens).sum::<usize>(),
++                completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0));
++        }
+         if kind == GraphKind::Speculative {
++
++            static TRACE25: std::sync::OnceLock<bool>=std::sync::OnceLock::new();
++            if *TRACE25.get_or_init(||std::env::var_os("DS25_TRACE").is_some()) {
++                let s=&measured_step;
++                eprintln!("EXEC25 {} {} {} {} {} {} {} {} {} {} {} {:?} {} {} {:?}",completion.fence.0,
++                    s.lanes.len(),s.batch_capacity,s.token_capacity,s.draft_tokens,s.packed_token_capacity,
++                    s.lanes.iter().fold(0u64,|m,l|m|(1u64<<l.request.slot)),
++                    s.lanes.iter().map(|l|l.start_position).max().unwrap_or(0),
++                    s.lanes.iter().map(|l|l.tokens).sum::<usize>(),verification_drafts,generated.len(),
++                    selection.origin,selection.retained_ns,completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
++                    completion.graph_index);
++            }
+             self.metrics.speculative_completed(
+                 measured_step.batch_capacity, measured_step.token_capacity,
+                 measured_step.draft_tokens,
+--- a/ignition/direct/server.py
++++ b/ignition/direct/server.py
+@@ -124,7 +124,12 @@
+     def __init__(self, model, peers, *, bind, eager, served_names, verbose, graph_times=None):
+         self.model, self.eager, self.verbose = model, eager, verbose
+         self.layout = Layout.of(model)
+-        self.scheduler = Scheduler(self.layout)
++        import dataclasses, os
++        rows,pages=model.buffers['memory_capacity'].cpu().tolist()
++        limit=max(0,rows-1-self.layout.max_active*self.layout.execution_rows)
++        print("Physical capacity",rows,pages,"snapshot limit",limit,flush=True)
++        self.layout=dataclasses.replace(self.layout,snapshots=min(limit,self.layout.snapshots),pages=min(pages,self.layout.pages))
++        self.scheduler = Scheduler(self.layout,prefix_cache=os.environ.get('ADA_DIRECT_PREFIX','0')=='1')
+         self.graph_times = None if graph_times is None else Path(graph_times)
+         self.recorded = load_graph_times(self.graph_times, self.layout) if eager and graph_times is not None else {}
+         self.clock_ns = 0
+--- a/ignition/preparation/capture.py
++++ b/ignition/preparation/capture.py
+@@ -1161,6 +1161,8 @@
+             with warm_retention, phase(progress, "Warm serving graphs", total=len(names)) as stage:
+                 for name in names:
+                     function = functions[name]
++                    if progress is not None:
++                        progress(f"warm {name} {torch.cuda.mem_get_info(device)[0]>>20} free {torch.cuda.memory_allocated(device)>>20} allocated, {torch.cuda.memory_reserved(device)>>20} reserved")
+                     if coordinator is not None:
+                         coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
+                     warm.wait_stream(torch.cuda.current_stream(device))
+@@ -1239,7 +1241,15 @@
+                             cap_stream_to_seed, new_sides, device, target_ws_pool,
+                             scratch_pool=scratch_pool, storage=warmup_storage,
+                         )
++            torch.cuda.empty_cache()
++            __import__("mem12").probe("before",device)
++            prime12=int(os.environ.get("ADA_PRIME12","0"))
++            if prime12 and not compiled:
++                assert 128<=prime12<=600
++                torch._C._accelerator_setAllocatorSettings("large_segment_size_mb:20")
+             ordered_names = _capture_order(names, compiled, coordinator)
++            if not compiled and os.getenv("ADA_VFIRST")=="1" and any(n.startswith("vision") for n in ordered_names):
++                ordered_names=sorted(ordered_names,key=lambda n: -int(n[6:]) if n.startswith("vision") and n[6:].isdigit() else 0)
+             has_staged = any(getattr(fwd, "carry_allocation_bytes", 0) > 0 for fwd in compiled.values())
+             prime_work = (
+                 max((max(getattr(fwd, "capture_allocation_sizes", ()), default=0) for fwd in compiled.values()), default=0)
+@@ -1287,6 +1297,10 @@
+                             with torch.cuda.stream(warm):
+                                 before_run(name)
+                             stream.wait_stream(warm)
++                        if prime12:
++                            torch.cuda.reset_peak_memory_stats(device)
++                            start12=torch.cuda.memory_allocated(device)
++                            if name=="prefill1024" and os.getenv("ADA_TRACE15")=="1" and torch.cuda.current_device()==0: __import__("mem15").start()
+                         _check_capture_stream_available(device=device, stream=stream)
+                         with (_preserve_forward_error() as invoke,
+                               _track_capture_min_compute_sms() as sm_tracker,
+@@ -1297,6 +1311,9 @@
+                                   guard_cuda_backing(graph, tuple(graphs.values()), graphs, compiled, functions,
+                                                      session, stream, pool, storage=warmup_storage),
+                                   torch.cuda.graph(graph, pool=pool, stream=stream)):
++                                if prime12 and not compiled and not graphs:
++                                    arena12 = torch.empty(prime12 << 20,device=device,dtype=torch.uint8)
++                                    del arena12
+                                 if not pool_primed:
+                                     # Prime the shared graph pool with separate work, carry, and 32 MiB
+                                     # stream-workspace segments so ascending stage pools reuse one work
+@@ -1322,6 +1339,10 @@
+                         if coop_policies:
+                             graph._flare_cooperative_grid_policies = dict(coop_policies)
+                         _register_captured_graph(graph, name=name, device=device, stream=stream)
++                        if prime12 and torch.cuda.current_device()==0:
++                            print("PEAK12",name,round((torch.cuda.max_memory_allocated(device)-start12)/2**20,2),torch.cuda.memory_reserved(device)>>20,flush=True)
++                            if name=="prefill1024" and os.getenv("ADA_TRACE15")=="1": __import__("mem15").finish()
++                        if name in ("vision9216","prefill1024","terminal_prefill1024","prefill256"): __import__("mem12").probe(name,device)
+                         graphs[name] = graph
+                         graph = None
+                     except BaseException as error:
+--- a/ignition/preparation/model.py
++++ b/ignition/preparation/model.py
+@@ -179,6 +179,10 @@
+                 self._synchronize_handoff()
+                 try:
+                     arguments = {} if peers is None else {"peer_fds": [peer.fileno() for peer in peers]}
++                    from os import getenv
++                    if getenv("ADA_AL14"):
++                        config.update(scheduler_policy="throughput",mtp_adaptive_verification_alpha=float(getenv("ADA_AL14")))
++                        print("POLICY14",config["scheduler_policy"],config["mtp_adaptive_verification_alpha"],flare_heliopause.__file__,flush=True)
+                     server = flare_heliopause.Server(self, manifest, json.dumps(config), **arguments)
+                 except BaseException as error:
+                     if getattr(error, "resources_retained", False):
+--- a/ignition/preparation/rank_group.py
++++ b/ignition/preparation/rank_group.py
+@@ -89,6 +89,11 @@
+     from multiprocessing.reduction import recv_handle
+ 
+     expected = sum(len(table["planes"]) for table in catalog["tables"])
++    if os.environ.get("DS_ENGRAM") == "disk":
++        if count != 0:
++            raise ValueError("unexpected resident descriptors in disk mode")
++        model.prepare_embedding_tables()
++        return
+     if count != expected:
+         raise ValueError("shared embedding descriptor count differs from its catalog")
+     descriptors = []
+@@ -246,9 +251,9 @@
+             if self.model.embedding_catalog is not None:
+                 from multiprocessing.reduction import send_handle
+ 
+-                with phase(self.progress, "Load resident embedding tables") as stage:
++                with phase(self.progress, "Prepare Engram tables") as stage:
+                     tables = self.model.prepare_embedding_tables()
+-                    stage.update(f"{tables.nbytes / (1 << 30):.1f} GiB on rank zero; binding {len(self.processes)} peers")
++                    stage.update(f"{tables.nbytes / (1 << 30):.1f} GiB logical data; binding {len(self.processes)} peers")
+                 descriptors = tables.descriptors
+                 check_cuda_backing(getattr(self.model, "_core_storage", None))
+                 for control, process in zip(self.controls, self.processes, strict=True):
