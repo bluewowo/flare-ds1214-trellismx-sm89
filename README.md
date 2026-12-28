@@ -18,27 +18,86 @@
 
 ## 快速部署
 
-先看[前置依赖](docs/deploy.md)。建议至少预留 700 GiB 本地 NVMe 可用空间，内存模式建议 384 GiB 或更多主机内存。普通 24 GB 4090 不适用。显存余量很小，接显示器的卡或其他 CUDA 进程都可能使捕获失败。
+先看[前置依赖](docs/deploy.md)。从零下载并构建建议预留至少 700 GiB 本地 NVMe **磁盘空间**。已有约 375 GiB 源文件可直接复用，仍需为 TP4 重排、草稿和编译缓存留出空间。普通 24 GB 4090 不适用。显存余量很小，接显示器或运行其他 CUDA 进程都可能使捕获失败。
+
+### 先选 Engram 放在哪里
+
+| 启动设置 | 主机内存需求 | 使用建议 |
+|---|---|---|
+| `DS_ENGRAM=ram`（默认） | 两层表合计约 **188.83 GiB** 常驻，整机建议 **384 GiB 或更多** | 内存充足时优先使用，文末性能数据来自此模式 |
+| `DS_ENGRAM=disk`（实验） | 从本地 NVMe 按需读行，**免去约 188.83 GiB 的整表常驻需求**，不沿用 384 GiB 的建议 | 需要支持直接 I/O 的文件系统，随机读延迟可能降低吞吐 |
+
+磁盘模式仍需主存容纳视觉锁页、索引、读写缓冲、驱动和系统进程。整表大小不能直接当成实测峰值降幅。分片读取测试已通过，四卡端到端的最低内存、速度与稳定性尚未测定。两种模式都保留四卡显存中的全部路由专家和共享 KV 池。[查看存储原理](docs/design.md)
+
+### 准备工作目录
 
 ```bash
 git clone https://github.com/bluewowo/flare-ds1214-trellismx-sm89.git
 cd flare-ds1214-trellismx-sm89
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 export WORK="$HOME/ds1214-tp4"
-./ds1214.sh up "$WORK"
+export DS_ENGRAM=ram    # 主存有限时改为 disk
 ```
 
-`up` 会联网下载约 375 GiB 模型输入及构建依赖。在私有工作目录编译、组装权重并启动前台服务。首次执行前请确认磁盘、网络、模型许可和驱动。日后启动直接用 `./ds1214.sh serve "$WORK"`。按 Ctrl+C 正常停止，等待四个 rank 都退出。
-
-默认命令包含 L15 投影，**不依赖 DUO 文件**。要复现同时支持普通请求和 DUO 请求的配置，先取得匹配的 sidecar。原地址匿名访问曾返回 HTTP 401，仓库不代发该文件。两种启动方式任选其一。
+默认启用 L15 投影。**只有需要 DUO 时**，才在部署前额外执行下面两行，指向已取得的 [WARMIND 文件](docs/steering.md)。原下载地址匿名访问曾返回 HTTP 401，普通版无需这个文件。
 
 ```bash
 export DS_DUO=1
 export DS_SIDECAR="$HOME/weights/warmind-1214-steering.safetensors"
+```
+
+### A. 尚未下载模型
+
+```bash
 ./ds1214.sh up "$WORK"
 ```
 
-内存不足时，在启动命令前设置 `DS_ENGRAM=disk`。磁盘路径已通过原生分片读取测试，尚无四卡端到端速度和稳定性结论。详见[存储选型](docs/design.md)。
+`up` 会下载依赖和两套模型输入，编译、组装、重排权重并启动前台服务。**已下载权重请直接用 B，已有完整工作目录用 C。**
+
+### B. 已下载权重，首次部署到四卡
+
+需要下面两个目录。使用 Hugging Face 缓存时，路径应指向具体版本的 `snapshots/<提交号>` 目录。
+
+| 本地目录 | 需要的文件 |
+|---|---|
+| `TRELLIS_DIR` | [TrellisMX 源文件清单](scripts/manifest.json)，含 `trellismx_tp2/` 下 80 个分片、索引、非专家权重和 QAD 文件。仅有预编译 Core 无法重排 |
+| `BASE_DIR` | [官方 1214 文件清单](scripts/official.json)，含第 1、2、43–48 片及配置、分词器、`inference/`、`encoding/` 等。已有完整 48 片也可直接用 |
+
+把下面两行改成实际路径。**`WORK` 要和官方第 47、48 片的真实文件在同一文件系统**，组装时需要创建硬链接。跨盘或仅下载了一套权重时看[已有权重的特殊情况](docs/deploy.md#local-inputs)。
+
+```bash
+export TRELLIS_DIR="$HOME/models/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE"
+export BASE_DIR="$HOME/models/DeepSeek-V4.1-Flash-1214"
+
+# 在新工作目录中执行一次。若文件已分别放在 WORK/trellis 和 WORK/base，跳过两条 ln。
+(
+  set -eu
+  mkdir -m 700 -p "$WORK"
+  ln -sT "$(realpath -e "$TRELLIS_DIR")" "$WORK/trellis"
+  ln -sT "$(realpath -e "$BASE_DIR")" "$WORK/base"
+  ./ds1214.sh install "$WORK"
+  ./ds1214.sh build "$WORK"
+  ./ds1214.sh test "$WORK"
+  ./ds1214.sh assets "$WORK"
+  ./ds1214.sh prepare "$WORK"
+  ./ds1214.sh plan "$WORK"
+  ./ds1214.sh serve "$WORK"
+)
+```
+
+这条路径跳过两套大权重下载。首次构建依赖和 L15 小文件仍可能联网。`prepare` 会检查输入并重排，首次会顺序读取两张 Engram 表计算摘要，即使选了 `disk` 也会有这次读盘。请保留源目录及链接。
+
+### C. 已部署完成，重启或切换存储模式
+
+先按 Ctrl+C 停止旧实例，等四个 rank 退出。在仓库目录恢复原来的 `WORK`、显卡和 DUO 设置，任选一条命令。切换 Engram 无需重新下载、量化或重排。
+
+```bash
+DS_ENGRAM=disk ./ds1214.sh serve "$WORK"
+# 切回内存模式时，停服后改用下一条
+# DS_ENGRAM=ram ./ds1214.sh serve "$WORK"
+```
+
+磁盘模式启动后检查四个 rank 是否都打印 `ENGRAM_DISK_READY`。换终端后若未指定 `DS_ENGRAM`，脚本默认使用 `ram`。
 
 ## 核对服务
 

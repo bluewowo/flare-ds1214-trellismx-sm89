@@ -31,7 +31,7 @@ uv --version
 protoc --version
 ```
 
-选择一个仍有 **700 GiB 以上可用空间** 的本地 NVMe 文件系统。原文件合计约 375 GiB，另需 TP4 重排件、草稿、临时文件、编译和下载缓存。实际临时占用随工具版本变化。RAM 路径光两层 Engram 就约 188.83 GiB，另需锁页视觉、文件缓存、Python、驱动和系统内存。建议 384 GiB 以上，检查容器或服务的内存限额。磁盘模式仍需充足主存。
+选择一个仍有 **700 GiB 以上可用空间** 的本地 NVMe 文件系统。原文件合计约 375 GiB，另需 TP4 重排件、草稿、临时文件、编译和下载缓存。实际临时占用随工具版本变化。RAM 路径光两层 Engram 就约 188.83 GiB，另需锁页视觉、文件缓存、Python、驱动和系统内存。因此 RAM 模式建议整机 384 GiB 以上。磁盘模式按需读行，免去约 188.83 GiB 的整表常驻，不要求按同样的 384 GiB 预算配置。最低可用主存和整机峰值降幅尚未经过四卡验证。两种模式都要检查容器或服务的内存限额。
 
 ## 2. 获取配方
 
@@ -67,6 +67,61 @@ export DS_DUO=0
 | 10 | `./ds1214.sh serve "$WORK"` | 先自动执行 check，再捕获计算图并前台监听本机 8099 |
 
 `install` 自动执行 sources，`build` 会复核来源标记。`JOBS=4` 可降低 Rust 构建并发。`--no-compile` 属于 Ignition 的 forward 编译选项，仍须构建 cubin、Rust 扩展和运行时 JIT 组件。构建依赖、Hugging Face 和 GitHub 公共下载均需可用网络。若模型需要授权，只在本机使用 Hugging Face 官方登录工具，切勿把凭据写进脚本或 issue。
+
+<a id="local-inputs"></a>
+### 已有权重的特殊情况
+
+两套源输入齐全时，按[首页的本地部署步骤](../README.md)执行。`assets` 只准备 L15 和可选 DUO。`prepare` 按两份清单核对路径、文件大小和小文件内容，不会下载缺失的大权重。对来源不确定的本地副本，先在 `assets` 之后执行 `./ds1214.sh verify "$WORK"` 校验全部输入。
+
+**只下载了一套，或官方权重在另一块盘。** 可用下面的命令替代首页 B 中的两条 `ln` 和 `install`。在仓库根目录运行，先按首页导出 `WORK`、`TRELLIS_DIR`、`BASE_DIR`。没有下载的那一套将对应变量设为空，例如 `export BASE_DIR=""`。使用全新工作目录。脚本只对空变量对应的仓库发起模型下载。若已有目录不完整，会报告缺少的路径。不会向已有模型目录写入文件。
+
+```bash
+./ds1214.sh install "$WORK" &&
+"$WORK/venv/bin/python" - <<'PY_LOCAL'
+import json, os, shutil
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+work = Path(os.environ["WORK"]).resolve(strict=True)
+for var, folder, manifest, repo in [
+    ("TRELLIS_DIR", "trellis", "manifest", "local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE"),
+    ("BASE_DIR", "base", "official", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+]:
+    src = os.environ[var]
+    dest = work / folder
+    if dest.exists() or dest.is_symlink():
+        raise SystemExit(f"Use a fresh directory, found {dest}")
+    meta = json.loads(Path(f"scripts/{manifest}.json").read_text())
+    names = [item["rfilename"] for item in meta["siblings"]]
+    if not src:
+        snapshot_download(repo, revision=meta["sha"], allow_patterns=names,
+                          local_dir=dest, max_workers=3)
+        continue
+    root = Path(src).resolve(strict=True)
+    for name in names:
+        if not (root / name).is_file():
+            raise SystemExit(f"Missing input: {root / name}")
+    if folder == "trellis":
+        dest.symlink_to(root, target_is_directory=True)
+        continue
+    dest.mkdir()
+    for name in sorted({Path(n).parts[0] for n in names}):
+        source = (root / name).resolve(strict=True)
+        target = dest / name
+        if name.startswith(("model-00047-", "model-00048-")):
+            if source.stat().st_dev != work.stat().st_dev:
+                print("Copying to work volume:", name, flush=True)
+                shutil.copyfile(source, target)
+                continue
+        target.symlink_to(source, target_is_directory=source.is_dir())
+PY_LOCAL
+```
+
+执行成功后从首页 B 的 `./ds1214.sh build "$WORK"` 继续，依次执行 `test`、`assets`、`prepare`、`plan` 和 `serve`。不要再执行 `up` 或 `download`，它们会调用两套权重的下载逻辑。
+
+- 上例仅在跨文件系统时复制官方第 47、48 片，两片合计约 189.13 GiB。两个大文件都在工作盘上时只建链接。若同盘仍因权限或文件系统限制无法创建硬链接，换用归本人所有且支持硬链接的本地文件副本。
+- `WORK` 下的 `base`、`trellis`、`clean` 都可能引用原文件。不要移动、覆盖或清理源目录。替换模型版本需要新工作目录。
+- 磁盘模式应把实际承载大表的文件放在支持直接 I/O 的本地 NVMe。启动时观察 `ENGRAM_DISK_READY`。首次 `prepare` 的顺序摘要读取与推理时的按需读取是两个独立阶段。
 
 ## 4. 从原权重生成本地布局
 
